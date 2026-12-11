@@ -721,6 +721,21 @@ class ReviewerConfiguration(unittest.TestCase):
                               side_effect=FileNotFoundError(errno.ENOENT, "removed", "reviewer.json")):
                 self.assertEqual(review_output.load_reviewer(tmp), {"provider": "codex", "model": "gpt-6.2-sol"})
             self.assertEqual(review_output.load_reviewer(tmp), chosen)
+        # A reviewer.json that is there and cannot be read, as a directory of its name is or a file
+        # the operator may not read, is no default choice: it is named with the system's reason.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "reviewer.json").mkdir()
+            with self.assertRaises(ValueError) as refused:
+                review_output.load_reviewer(tmp)
+            self.assertEqual(str(refused.exception),
+                             f"reviewer.json in this run cannot be read ({self.unreadable(root / 'reviewer.json')})")
+            (root / "reviewer.json").rmdir()
+            with patch.object(review_output.Path, "read_text",
+                              side_effect=PermissionError(errno.EACCES, "Permission denied", "reviewer.json")):
+                with self.assertRaises(ValueError) as refused:
+                    review_output.load_reviewer(tmp)
+            self.assertEqual(str(refused.exception), "reviewer.json in this run cannot be read (Permission denied)")
         # The model reaches agent names, receipts and state directories, so it is a plain ID.
         for bad in ({"provider": "cursor", "model": "m"}, {"provider": "claude", "model": "a/b"},
                     {"provider": "claude", "model": "../m"}, {"provider": "claude", "model": "m model"},
@@ -894,7 +909,21 @@ class ReviewerConfiguration(unittest.TestCase):
                  "supply --model with --provider claude"),
                 (["--effort", "high"], 2, "unknown option: --effort"),
                 (["--provider", "cursor", "--model", "m"], 1,
-                 "reviewer.json must hold a provider (codex or claude) and a plain model ID")):
+                 "reviewer.json must hold a provider (codex or claude) and a plain model ID"),
+                (["--max-input-tokens", "0"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "-5"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "4 000"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "40,000"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "٤٠٠٠٠"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "40000.0"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                # A wrapper that passes an unset budget variable gives an empty value: refused as any
+                # other that is not a number of tokens, not read as the absence of one.
+                (["--max-input-tokens", ""], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", " "], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "40000", "--max-input-tokens", ""], 1,
+                 "a prompt limit is a whole number of tokens, one at the least"),
+                # The reviewer is checked first: a Claude run without a model is refused before its limit is read.
+                (["--max-input-tokens", "40000", "--provider", "claude"], 2, "supply --model with --provider claude")):
             with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as tmp:
                 target = Path(tmp, "run")
                 result = subprocess.run(["sh", str(prepare), str(target), *arguments], capture_output=True, text=True,
@@ -904,6 +933,46 @@ class ReviewerConfiguration(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 # Each check comes before the run directory and the pin.
                 self.assertFalse(target.exists())
+
+    def test_preparing_a_run_freezes_the_prompt_limit_it_was_asked_for(self):
+        # The preparation up to its first download, with Git answering from a stand-in: the pin is the
+        # stand-in's, and nothing is fetched.
+        prepare = Path(review_output.__file__).with_name("prepare.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            stand_in = Path(tmp, "bin")
+            stand_in.mkdir()
+            (stand_in / "python3").symlink_to(sys.executable)
+            (stand_in / "git").write_text(
+                "#!/bin/sh\n"
+                "# Where the repository is, and one commit that holds a package: all the pin asks.\n"
+                'for argument in "$@"; do\n'
+                '  case $argument in\n'
+                '    --show-toplevel) echo "$STAND_IN_REPO" ;;\n'
+                '    *"{commit}") echo cccccccccccccccccccccccccccccccccccccccc ;;\n'
+                '    ls-tree) printf \'100644 blob bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\t__init__.py\\0\' ;;\n'
+                '    archive) echo "the stand-in Git has no archive" >&2; exit 97 ;;\n'
+                '  esac\n'
+                'done\n')
+            (stand_in / "git").chmod(0o755)
+            env = dict(os.environ, PATH=f"{stand_in}:{os.environ['PATH']}", STAND_IN_REPO=str(Path(tmp, "repo")))
+            def prepare_run(*options):
+                target = Path(tmp, "run")
+                shutil.rmtree(target, ignore_errors=True)
+                result = subprocess.run(["sh", str(prepare), str(target), "--provider", "claude", "--model", "claude-sonnet-5-5",
+                                         *options], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, timeout=60)
+                # Stopped at its first download, after all it writes before any.
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (97, "", "the stand-in Git has no archive\n"))
+                return target
+            target = prepare_run("--max-input-tokens", "40000")
+            # The limit is written where the runner reads it, beside the reviewer.
+            self.assertEqual((target / review_output.LIMIT).read_text(), '{"max_input_tokens": 40000}\n')
+            self.assertEqual(review_output.load_limit(target), "40000")
+            self.assertEqual(json.loads((target / "reviewer.json").read_text()), {"provider": "claude", "model": "claude-sonnet-5-5"})
+            # A run prepared without a limit has none to read.
+            target = prepare_run()
+            self.assertFalse((target / review_output.LIMIT).exists())
+            self.assertIsNone(review_output.load_limit(target))
 
     def test_a_provider_whose_cli_is_not_installed_has_no_login(self):
         empty = Path(tempfile.mkdtemp())
@@ -936,10 +1005,17 @@ class ReviewerConfiguration(unittest.TestCase):
                 # The login was read; the case index was refused before any checkout or review.
 
     @staticmethod
-    def published(root, tier="regular", *, legacy=False, provider="Codex CLI", model="gpt-6.2-sol"):
-        """One published review in a run, with the receipt it was scored from."""
-        key = "octo_cat_1-" + "b" * 8
-        receipt = {"benchmark": {"provider": provider, "model": model}, "findings": [], "state": "empty"}
+    def published(root, tier="regular", *, legacy=False, provider="Codex CLI", model="gpt-6.2-sol",
+                  limit=review_output.UNSAID, base=review_output.UNSAID, key="octo_cat_1-" + "b" * 8):
+        """One published review in a run, with the receipt it was scored from. The review was given
+        `limit` where one is, as `review.py` records it; a receipt from before that says none. The
+        package configured it with `base` where one is, as its report says."""
+        benchmark = {"provider": provider, "model": model}
+        if limit is not review_output.UNSAID:
+            benchmark["prompt_limit"] = limit
+        receipt = {"benchmark": benchmark, "findings": [], "state": "empty"}
+        if base is not review_output.UNSAID:
+            receipt["base_input_tokens"] = base
         raw = json.dumps(receipt)
         if legacy:
             # A publication from before attempts were kept: its receipt is the convenience copy.
@@ -953,6 +1029,15 @@ class ReviewerConfiguration(unittest.TestCase):
                              receipt_sha256=review_output.digest(raw.encode()))
         (root / tier / "findings").mkdir(parents=True, exist_ok=True)
         (root / tier / "findings" / (key + ".json")).write_text(json.dumps(candidate))
+
+    @staticmethod
+    def unreadable(path):
+        """What the system says of a file that cannot be read, as a refusal names it."""
+        try:
+            path.read_text()
+        except OSError as error:
+            return error.strerror
+        raise AssertionError(f"{path} could be read")
 
     def test_a_run_whose_reviewer_json_is_not_a_reviewer_says_so(self):
         import run
@@ -971,6 +1056,21 @@ class ReviewerConfiguration(unittest.TestCase):
                                 str(stopped.exception.code))
                 self.assertTrue(stopped.exception.code.endswith("). Fix it, or prepare a new run directory."))
                 login.assert_not_called()
+        # One that is there and cannot be read, as a directory of its name is, ends the run the same
+        # way, with the system's reason in place of what is wrong with it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "assay-pin.json").write_text("{}")
+            (root / "manifest.json").write_text(json.dumps([{}] * 219))
+            (root / "reviewer.json").mkdir()
+            with patch.object(run, "root", root), patch.object(run, "signed_in") as login, \
+                    patch.object(sys, "argv", ["run.py"]), self.assertRaises(SystemExit) as stopped:
+                run.main()
+            run.cases.clear()
+            self.assertEqual(stopped.exception.code,
+                             f"reviewer.json in this run cannot be read ({self.unreadable(root / 'reviewer.json')}). "
+                             "Fix it, or prepare a new run directory.")
+            login.assert_not_called()
 
     def test_a_run_with_reviews_is_not_resumed_by_another_reviewer(self):
         import run
@@ -994,10 +1094,12 @@ class ReviewerConfiguration(unittest.TestCase):
                                     ({"provider": "codex", "model": "gpt-7.0-sol"}, True)):
                 with self.subTest(chosen=chosen), patch.object(run, "root", root), \
                         patch.object(run, "load_reviewer", return_value=chosen), \
-                        patch.object(run, "signed_in", return_value="ChatGPT subscription"), \
+                        patch.object(run, "signed_in", return_value="ChatGPT subscription") as asked, \
                         patch.object(sys, "argv", ["run.py", "0"]), self.assertRaises(SystemExit) as stopped:
                     run.main()
                 run.cases.clear()
+                # Refused by what the run holds, before the provider's CLI is asked for a login.
+                asked.assert_not_called()
                 self.assertTrue(refused)
                 self.assertTrue(stopped.exception.code.startswith("this run's reviews were written by "), stopped.exception.code)
                 self.assertIn("Codex CLI gpt-6.2-sol", stopped.exception.code)
@@ -1020,6 +1122,36 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(sorted(call.args[0] for call in worker.call_args_list), [0, 1])
             # The runner checks; the tie is written by a review, and these were stand-ins.
             self.assertFalse((root / review_output.BOUND).exists())
+
+    def test_a_tied_run_that_now_names_another_reviewer_or_limit_is_refused_before_the_provider_is_asked(self):
+        import run
+        sol = {"provider": "codex", "model": "gpt-6.2-sol"}
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        own = "the limit the pinned package reads from its own settings"
+        for chosen, said in ((sonnet, "this run is tied to Codex CLI gpt-6.2-sol, and its reviewer is now Claude Code "
+                                      "claude-sonnet-5-5. Prepare a new run directory for another reviewer."),
+                             (sol, f"this run is tied to a prompt limit of 40000 tokens, and this review would run within {own}. "
+                                   "Prepare a new run directory for another limit.")):
+            with self.subTest(reviewer_json=chosen), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "assay-pin.json").write_text("{}")
+                (root / "manifest.json").write_text(json.dumps([{}] * 219))
+                (root / "reviewer.json").write_text(json.dumps(chosen))
+                bound = root / review_output.BOUND
+                # A run tied to Codex and to a limit, with a review of its reviewer still counted in it.
+                bound.write_text(json.dumps(dict(sol, running=1, limit=40000)))
+                for login in (None, "ChatGPT subscription", "Claude Code login (claude.ai)"):
+                    with self.subTest(login=login), patch.object(run, "root", root), \
+                            patch.object(run, "signed_in", return_value=login) as asked, patch.object(run, "review") as worker, \
+                            patch.object(sys, "argv", ["run.py", "0"]), self.assertRaises(SystemExit) as stopped:
+                        run.main()
+                    run.cases.clear()
+                    # Signed in to either provider or to neither, the run ends with the tie's one sentence,
+                    # before the provider's CLI is asked and before any review, and writes nothing.
+                    self.assertEqual(stopped.exception.code, said)
+                    asked.assert_not_called()
+                    worker.assert_not_called()
+                self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1, limit=40000))
 
     def test_a_run_is_tied_to_its_first_reviewer_before_any_review(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
@@ -1079,8 +1211,17 @@ class ReviewerConfiguration(unittest.TestCase):
                 review_output.check_tie(root, sonnet)
             self.assertEqual(str(refused.exception),
                              "reviewer-bound.json in this run is not a reviewer. Restore it, or prepare a new run directory.")
-            # A claimer killed between writing the tie and publishing it leaves only its staging file.
+            # A tie that cannot be read, as a directory of its name is, is refused the same way, and
+            # is not replaced.
             (root / review_output.BOUND).unlink()
+            (root / review_output.BOUND).mkdir()
+            with self.assertRaises(ValueError) as refused:
+                review_output.check_tie(root, sonnet)
+            self.assertEqual(str(refused.exception),
+                             "reviewer-bound.json in this run is not a reviewer. Restore it, or prepare a new run directory.")
+            self.assertTrue((root / review_output.BOUND).is_dir())
+            (root / review_output.BOUND).rmdir()
+            # A claimer killed between writing the tie and publishing it leaves only its staging file.
             (root / ("." + review_output.BOUND + ".pending")).write_text('{"provider": "cl')
             (root / "reviewer.json").write_text(json.dumps(sol))
             review_output.bind_reviewer(root, sol)
@@ -1118,8 +1259,8 @@ class ReviewerConfiguration(unittest.TestCase):
                     review_output.check_run(root, sol)
                 self.assertTrue(str(refused.exception).startswith(
                     "the receipt of octo_cat_1-bbbbbbbb under regular is missing or is not the one its findings were scored "
-                    "from, so the reviewer that wrote it is unknown. Restore it, or remove that case's findings and attempts "
-                    "to review it again."), str(refused.exception))
+                    "from, so the reviewer that wrote it, and the limit it ran within, are unknown. Restore it, or remove "
+                    "that case's findings and attempts to review it again."), str(refused.exception))
                 # A tied run is known by its tie, and its receipts are not read.
                 (root / review_output.BOUND).write_text(json.dumps(sol))
                 with patch.object(review_output, "reviewers_so_far", side_effect=AssertionError("the receipts were read")):
@@ -1158,8 +1299,8 @@ class ReviewerConfiguration(unittest.TestCase):
                 with self.subTest(value=value):
                     damaged(value)
                     message = "the receipt of octo_cat_1-bbbbbbbb under regular is missing or is not the one its findings were " \
-                              "scored from, so the reviewer that wrote it is unknown. Restore it, or remove that case's findings " \
-                              "and attempts to review it again."
+                              "scored from, so the reviewer that wrote it, and the limit it ran within, are unknown. Restore it, " \
+                              "or remove that case's findings and attempts to review it again."
                     with self.assertRaises(ValueError) as refused:
                         review_output.reviewers_so_far(root)
                     self.assertEqual(str(refused.exception), message)
@@ -1172,8 +1313,8 @@ class ReviewerConfiguration(unittest.TestCase):
         # plain words: the damaged one is named, as a receipt that cannot be read is, and not a
         # traceback from comparing the two.
         message = ("the receipt of octo_cat_2-cccccccc under regular is missing or is not the one its findings were scored "
-                   "from, so the reviewer that wrote it is unknown. Restore it, or remove that case's findings and attempts "
-                   "to review it again.")
+                   "from, so the reviewer that wrote it, and the limit it ran within, are unknown. Restore it, or remove "
+                   "that case's findings and attempts to review it again.")
         key = "octo_cat_2-" + "c" * 8
         for benchmark in ({"provider": "Codex CLI", "model": None}, {"provider": None, "model": "gpt-6.2-sol"},
                           {"provider": "Codex CLI", "model": 7}, {"provider": "Codex CLI"}, []):
@@ -1192,6 +1333,298 @@ class ReviewerConfiguration(unittest.TestCase):
                 with self.assertRaises(ValueError) as refused:
                     review_output.check_reviewer(root, {"provider": "codex", "model": "gpt-6.2-sol"})
                 self.assertEqual(str(refused.exception), message)
+
+    def test_a_run_stays_with_the_prompt_limit_it_is_tied_to(self):
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        sol = {"provider": "codex", "model": "gpt-6.2-sol"}
+        own = "the limit the pinned package reads from its own settings"
+        tied = "this run is tied to a prompt limit of 40000 tokens, and this review would run within "
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "reviewer.json").write_text(json.dumps(sonnet))
+            bound = root / review_output.BOUND
+            # An empty run: the first review to claim it ties it to its reviewer and to the limit it
+            # runs within, and each review of that reviewer and limit is counted.
+            review_output.bind_reviewer(root, sonnet, 40000)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=40000))
+            review_output.bind_reviewer(root, sonnet, 40000)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=2, limit=40000))
+            # A review that would run within another limit is refused, and the tie is not touched.
+            for other, said in ((None, f"{tied}{own}. Prepare a new run directory for another limit."),
+                                (20000, f"{tied}20000 tokens. Prepare a new run directory for another limit.")):
+                with self.subTest(other=other), self.assertRaises(ValueError) as refused:
+                    review_output.bind_reviewer(root, sonnet, other)
+                self.assertEqual(str(refused.exception), said)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=2, limit=40000))
+            # The read-only checks name the limit where one is given, and a tied run is known by its
+            # tie: no receipt is read. A review that does not say a limit is not asked for one.
+            receipts = {"side_effect": AssertionError("the receipts were read")}
+            with patch.object(review_output, "published_reviews", **receipts):
+                self.assertIsNot(review_output.check_tie(root, sonnet), False)
+                review_output.check_run(root, sonnet)
+                review_output.bind_reviewer(root, sonnet)
+                self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=3, limit=40000))
+                for check in (review_output.check_tie, review_output.check_run):
+                    with self.subTest(check=check.__name__), self.assertRaises(ValueError) as refused:
+                        check(root, sonnet, None)
+                    self.assertEqual(str(refused.exception), f"{tied}{own}. Prepare a new run directory for another limit.")
+                # Another reviewer is still refused first.
+                with self.assertRaises(ValueError) as refused:
+                    review_output.check_run(root, sol, 40000)
+                self.assertTrue(str(refused.exception).startswith("this run is tied to Claude Code claude-sonnet-5-5"))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=3, limit=40000))
+            # The account of a review keeps the limit in the tie.
+            review_output.end_review(root, sonnet, False)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=2, limit=40000))
+            review_output.end_review(root, sonnet, True)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=40000))
+            review_output.end_review(root, sonnet, True)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=40000))
+            # A run tied to no prompt limit refuses a review that would run within one.
+            bound.unlink()
+            review_output.bind_reviewer(root, sonnet, None)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=None))
+            with self.assertRaises(ValueError) as refused:
+                review_output.bind_reviewer(root, sonnet, 40000)
+            self.assertEqual(str(refused.exception), "this run is tied to no prompt limit, and this review would run within "
+                                                     "40000 tokens. Prepare a new run directory for another limit.")
+            review_output.bind_reviewer(root, sonnet, None)
+            self.assertEqual(review_output.read_tie(bound), (sonnet, 2, None))
+            # A tie whose limit is not one is refused as a tie that is not a reviewer is, and is not
+            # overwritten.
+            for bad in ("40000", 0, True, [40000]):
+                with self.subTest(bad=bad):
+                    bound.write_text(json.dumps(dict(sonnet, limit=bad)))
+                    with self.assertRaises(ValueError) as refused:
+                        review_output.check_tie(root, sonnet)
+                    self.assertEqual(str(refused.exception),
+                                     "reviewer-bound.json in this run is not a reviewer. Restore it, or prepare a new run directory.")
+                    self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=bad))
+
+    def test_a_run_with_reviews_is_not_continued_within_another_limit(self):
+        import run
+        sol = {"provider": "codex", "model": "gpt-6.2-sol"}
+        own = "the limit the pinned package reads from its own settings"
+        written = ("this run's reviews were written within a prompt limit of 40000 tokens, and this review would run within "
+                   f"{own}. Prepare a new run directory for another limit.")
+        damaged = ("the receipt of octo_cat_1-bbbbbbbb under regular is missing or is not the one its findings were scored "
+                   "from, so the reviewer that wrote it, and the limit it ran within, are unknown. Restore it, or remove "
+                   "that case's findings and attempts to review it again.")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bound = root / review_output.BOUND
+            (root / "reviewer.json").write_text(json.dumps(sol))
+            (root / "assay-pin.json").write_text("{}")
+            (root / "manifest.json").write_text(json.dumps([{}] * 219))
+            # Reviews published within a limit, in a run that holds no tie: a run directory from
+            # before it could be tied, or whose tie was removed by hand. It is judged by them.
+            self.published(root, limit=40000)
+            self.assertEqual(review_output.limits_so_far(root), {40000})
+            self.assertEqual(review_output.reviewers_so_far(root), {("Codex CLI", "gpt-6.2-sol")})
+            for other, said in ((20000, "this run's reviews were written within a prompt limit of 40000 tokens, and this review "
+                                          "would run within 20000 tokens. Prepare a new run directory for another limit."),
+                                (None, written)):
+                with self.subTest(other=other):
+                    with self.assertRaises(ValueError) as refused:
+                        review_output.bind_reviewer(root, sol, other)
+                    self.assertEqual(str(refused.exception), said)
+                    self.assertFalse(bound.exists())
+                    with self.assertRaises(ValueError) as refused:
+                        review_output.check_run(root, sol, other)
+                    self.assertEqual(str(refused.exception), said)
+            # Asked without a limit, a review is judged by who wrote them.
+            review_output.check_run(root, sol)
+            # The runner reads its limit once with its reviewer, from the file its preparation
+            # wrote, and refuses before any checkout: where that file names another limit than the
+            # reviews were written within, the run ends with that sentence and starts no review.
+            # Within the same one, it starts the review.
+            other = ("this run's reviews were written within a prompt limit of 40000 tokens, and this review would run "
+                     "within 20000 tokens. Prepare a new run directory for another limit.")
+            worker = Mock(return_value=None)
+            for limit, outcome, started in (("20000", other, 0), ("40000", None, 1)):
+                with self.subTest(limit=limit):
+                    # What the runner reads, as its preparation writes it. The runner sets its own
+                    # copy from this file at startup, so patching that copy would be undone.
+                    (root / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit(limit)) + "\n")
+                    with patch.object(run, "root", root), patch.object(run, "load_reviewer", return_value=sol), \
+                            patch.object(run, "signed_in", return_value="ChatGPT subscription") as login, \
+                            patch.object(run, "review", worker) as review, patch.object(run.procgroup, "exit_on_signals"), \
+                            patch.object(sys, "argv", ["run.py", "0"]):
+                        review.reset_mock()
+                        if outcome is None:
+                            run.main()
+                            login.assert_called_once()
+                        else:
+                            with self.assertRaises(SystemExit) as stopped:
+                                run.main()
+                            self.assertEqual(stopped.exception.code, outcome)
+                            # The run's own reviews refuse it, before the provider's CLI is asked.
+                            login.assert_not_called()
+                        if started:
+                            review.assert_called_once_with(0)
+                        else:
+                            review.assert_not_called()
+                    run.cases.clear()
+                    run.stop.clear()
+                    self.assertFalse(bound.exists())
+            (root / review_output.LIMIT).unlink()
+            # Within the limit they were written within, the review ties the run to it.
+            review_output.bind_reviewer(root, sol, 40000)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1, limit=40000))
+            bound.unlink()
+            # A review that ran within the pinned package's own limit is one more limit of the run.
+            self.published(root, tier="mid", limit=None)
+            self.assertEqual(review_output.limits_so_far(root), {40000, None})
+            with self.assertRaises(ValueError) as refused:
+                review_output.bind_reviewer(root, sol, 20000)
+            self.assertEqual(str(refused.exception), "this run's reviews were written within no prompt limit and a prompt limit "
+                                                     "of 40000 tokens, and this review would run within 20000 tokens. "
+                                                     "Prepare a new run directory for another limit.")
+            self.assertFalse(bound.exists())
+            # A receipt whose limit is not one is a damaged one, named as the others are.
+            shutil.rmtree(root / "regular")
+            shutil.rmtree(root / "mid")
+            self.published(root, limit="40000")
+            with self.assertRaises(ValueError) as refused:
+                review_output.limits_so_far(root)
+            self.assertEqual(str(refused.exception), damaged)
+            # Receipts from before the limit was recorded do not say, and do not refuse.
+            shutil.rmtree(root / "regular")
+            self.published(root)
+            self.assertEqual(review_output.limits_so_far(root), set())
+            review_output.bind_reviewer(root, sol, 40000)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1, limit=40000))
+            # One of them that says the limit the package configured its review with ran within it: a
+            # review that would run within another limit it is given is refused by it, at its claim and
+            # by the runner at startup, and nothing is written.
+            bound.unlink()
+            shutil.rmtree(root / "regular")
+            self.published(root, base=6000)
+            self.assertEqual(review_output.limits_so_far(root), set())
+            self.assertEqual(review_output.configured_so_far(root), {6000})
+            legacy = ("this run's reviews were written within a prompt limit of 6000 tokens, and this review would run "
+                      "within 40000 tokens. Prepare a new run directory for another limit.")
+            for check in (review_output.check_run, review_output.bind_reviewer):
+                with self.subTest(check=check.__name__), self.assertRaises(ValueError) as refused:
+                    check(root, sol, 40000)
+                self.assertEqual(str(refused.exception), legacy)
+                self.assertFalse(bound.exists())
+            # Given no limit, it is not refused here: the limit it runs within is known only once it
+            # has reviewed, and then it is held to the run, and publishes nothing within another.
+            review_output.check_run(root, sol, None)
+            review_output.bind_reviewer(root, sol, None)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1, limit=None))
+            before = set((root / "regular" / "attempts").glob("*/*.json"))
+            with self.assertRaises(ValueError) as refused:
+                review_output.publish_review(root, sol, root / "regular", "octo_cat_2-" + "b" * 8,
+                                             {"state": "reviewed", "findings": [], "base_input_tokens": 50000}, {}, "agent", None)
+            self.assertEqual(str(refused.exception), "this run's reviews were configured with a prompt limit of 6000 tokens, and "
+                                                     "this review was configured with 50000 tokens. Prepare a new run directory "
+                                                     "for another limit.")
+            self.assertEqual(set((root / "regular" / "attempts").glob("*/*.json")), before)
+            review_output.end_review(root, sol, False)
+            bound.unlink()
+            # Within the limit they ran within, a review given it ties the run to it.
+            review_output.bind_reviewer(root, sol, 6000)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1, limit=6000))
+            # A tie from before ties carried the limit is judged by the published reviews, once, and
+            # then says the limit of the review that claimed it.
+            bound.unlink()
+            shutil.rmtree(root / "regular")
+            self.published(root, limit=40000)
+            bound.write_text(json.dumps(dict(sol, running=1)))
+            # By the runner at startup as by the review that claims it, and the tie is left as it is.
+            with self.assertRaises(ValueError) as refused:
+                review_output.check_run(root, sol, None)
+            self.assertEqual(str(refused.exception), written)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1))
+            with self.assertRaises(ValueError) as refused:
+                review_output.bind_reviewer(root, sol, None)
+            self.assertEqual(str(refused.exception), written)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1))
+            # Asked without a limit, neither is refused, and the tie still does not say.
+            review_output.check_run(root, sol)
+            review_output.bind_reviewer(root, sol)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=2))
+            review_output.bind_reviewer(root, sol, 40000)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=3, limit=40000))
+
+    def test_a_run_that_froze_no_limit_publishes_only_reviews_configured_with_one_limit(self):
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        configured = ("this run's reviews were configured with a prompt limit of {}, and this review was configured with "
+                      "{} tokens. Prepare a new run directory for another limit.")
+        key = "octo_cat_1-" + "b" * 8
+        pr = {"repo": "https://github.com/octo/cat", "base": "a" * 40, "head": "b" * 40, "pr_number": 1}
+        def attempts(root):
+            return {path for tier in review_output.TIERS for path in (root / tier / "attempts").glob("*/*.json")}
+        def publish(root, base, tier="regular", **report):
+            # A review that has reviewed: its report names its reviewer and says the limit the package
+            # configured it with. One that publishes gives its account, as a review does.
+            review = {"state": "reviewed", "findings": [],
+                      "benchmark": {"provider": "Claude Code", "model": "claude-sonnet-5-5", "prompt_limit": None}}
+            findings = review_output.publish_review(root, sonnet, root / tier, key, dict(review, **report, base_input_tokens=base),
+                                                    pr, f"assay-{tier}-claude-sonnet-5-5", None)
+            review_output.end_review(root, sonnet, True)
+            return findings
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "reviewer.json").write_text(json.dumps(sonnet))
+            bound = root / review_output.BOUND
+            # A receipt names the limit the package configured its review with; one from before the
+            # package said, or one that says nothing that is a limit, says nothing.
+            self.assertEqual(review_output.configured_so_far(root), set())
+            self.published(root, limit=None, base=6000)
+            self.published(root, tier="mid", limit=None, base=40000)
+            for number, said in enumerate(("6000", None, 0, True, [6000])):
+                with self.subTest(receipt_says=said):
+                    self.published(root, tier="max", limit=None, base=said, key=f"octo_cat_1-{number:08x}")
+                    self.assertEqual(review_output.configured_so_far(root), {6000, 40000})
+            with self.assertRaises(ValueError) as refused:
+                review_output.check_configured(root, 6000)
+            self.assertEqual(str(refused.exception), configured.format("40000 tokens", 6000))
+            for said in (review_output.UNSAID, None, "6000", 0, True, [6000]):
+                with self.subTest(report_says=said):
+                    review_output.check_configured(root, said)
+            for tier in review_output.TIERS:
+                shutil.rmtree(root / tier)
+            # An empty run: whatever the package configured the first review with is the run's.
+            review_output.check_configured(root, 6000)
+            review_output.bind_reviewer(root, sonnet, None)
+            self.assertEqual(publish(root, 6000), 0)
+            self.assertEqual(review_output.configured_so_far(root), {6000})
+            self.assertEqual(review_output.limits_so_far(root), {None})
+            self.assertEqual(review_output.reviewers_so_far(root), {("Claude Code", "claude-sonnet-5-5")})
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=None))
+            # One the package configured with the same limit publishes beside it, at another tier.
+            review_output.bind_reviewer(root, sonnet, None)
+            self.assertEqual(publish(root, 6000, tier="mid"), 0)
+            self.assertEqual(len(attempts(root)), 2)
+            # One started by hand, in an environment that set the package's own limit or over a saved
+            # setup, is configured with another: it has reviewed by then, and publishes nothing. It
+            # ends with one sentence, and the tie and every attempt are as they were.
+            for other in (50000, 40000, 1):
+                with self.subTest(configured_with=other):
+                    review_output.bind_reviewer(root, sonnet, None)
+                    with self.assertRaises(ValueError) as refused:
+                        publish(root, other)
+                    self.assertEqual(str(refused.exception), configured.format("6000 tokens", other))
+                    self.assertEqual(len(attempts(root)), 2)
+                    self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=None))
+                    review_output.end_review(root, sonnet, False)
+            # A report that says nothing that is a limit is not held to one, and still says so.
+            review_output.bind_reviewer(root, sonnet, None)
+            self.assertEqual(review_output.publish_review(root, sonnet, root / "max", key, {"state": "reviewed", "findings": [],
+                                                          "benchmark": {"provider": "Claude Code", "model": "claude-sonnet-5-5",
+                                                                        "prompt_limit": None}},
+                                                          pr, "assay-max-claude-sonnet-5-5", None), 0)
+            self.assertEqual(len(attempts(root)), 3)
+            self.assertEqual(review_output.configured_so_far(root), {6000})
+            with self.assertRaises(ValueError) as refused:
+                publish(root, 50000)
+            # A run with no published review and no tie: the check reads nothing and refuses no one.
+            for tier in review_output.TIERS:
+                shutil.rmtree(root / tier)
+            review_output.check_configured(root, 50000)
 
     def test_the_reviewer_is_read_again_under_the_claim(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
@@ -1249,14 +1682,22 @@ class ReviewerConfiguration(unittest.TestCase):
             root = Path(tmp)
             (root / "reviewer.json").write_text(json.dumps(sonnet))
             (root / "manifest.json").write_text(json.dumps([{"nwo": "octo/cat", "pr_number": 7}, {}]))
-            # A case, a tier and a checkout, then the reviewer a run started with, or nothing, and after
-            # the reviewer the limit its run froze, or nothing: any other command line is refused before
-            # the review reads its reviewer or asks its provider. A limit is a whole number of tokens.
+            # A case, a tier and a checkout, then the reviewer a run started with, or nothing, after
+            # the reviewer the limit its run froze, or nothing, and after the limit the runner's `frozen`,
+            # or nothing: any other command line is refused before the review reads its reviewer or asks
+            # its provider. A limit is a whole number of tokens.
             for bad in ([], ["0", "regular"], ["0", "regular", "/tmp/repo", "claude"], ["0", "regular", "/tmp/repo", "claude", "m", "x"],
                         ["0", "draft", "/tmp/repo"], ["0", "draft", "/tmp/repo", "claude", "m", "40000"],
                         ["0", "regular", "/tmp/repo", "claude", "m", "0"], ["0", "regular", "/tmp/repo", "claude", "m", "4 000"],
                         ["0", "regular", "/tmp/repo", "claude", "m", "٤٠٠٠٠"], ["0", "regular", "/tmp/repo", "claude", "m", ["40000"]],
-                        ["0", "regular", "/tmp/repo", "claude", "m", "40000", "x"]):
+                        ["0", "regular", "/tmp/repo", "claude", "m", "40000", "x"],
+                        ["0", "regular", "/tmp/repo", "claude", "m", "40000", "Frozen"],
+                        ["0", "regular", "/tmp/repo", "claude", "m", "40000", " frozen"],
+                        ["0", "regular", "/tmp/repo", "claude", "m", "40000", "frozen "],
+                        ["0", "regular", "/tmp/repo", "claude", "m", "none", "frozen", "x"],
+                        ["0", "regular", "/tmp/repo", "claude", "m", "none", "frozen", "frozen"],
+                        ["0", "regular", "/tmp/repo", "claude", "m", "frozen"], ["0", "regular", "/tmp/repo", "claude", "m", "x", "frozen"],
+                        ["0", "regular", "/tmp/repo", "frozen"]):
                 with self.subTest(arguments=bad), patch.object(review_output, "load_reviewer") as read, \
                         patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
                     review_output.review_setup(root, bad)
@@ -1312,6 +1753,117 @@ class ReviewerConfiguration(unittest.TestCase):
                     self.assertRaises(ValueError) as refused:
                 review_output.review_setup(root, ["1", "mid", "/tmp/repo", "codex", "gpt-6.2-sol", "40000"])
             self.assertEqual(str(refused.exception), changed)
+            # A run that froze a prompt limit has a review started by hand run within it, given on its
+            # command line or not. One given that is not the frozen limit is refused before the provider
+            # is asked, as is a limit file that is not one; the reviewer is still checked before it.
+            (root / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("40000")) + "\n")
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
+                for by_hand in (["1", "mid", "/tmp/repo"], ["1", "regular", "/tmp/repo", "claude", "claude-sonnet-5-5"],
+                                ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", "40000"]):
+                    with self.subTest(arguments=by_hand):
+                        self.assertEqual(review_output.review_setup(root, by_hand),
+                                         (sonnet, {}, "Claude Code login (claude.ai)", by_hand[1], "/tmp/repo", 40000))
+            conflict = ("this run froze a prompt limit of 40000 tokens and the command line gives 20000, so its reviews "
+                        "would not all run within one limit. Start the review without a limit, or prepare a new run "
+                        "directory for another.")
+            with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", "20000"])
+            self.assertEqual(str(refused.exception), conflict)
+            asked.assert_not_called()
+            with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo", "codex", "gpt-6.2-sol", "20000"])
+            self.assertEqual(str(refused.exception), changed)
+            asked.assert_not_called()
+            # The limit file is changed to another limit while the runner goes on. A review the runner
+            # started ends with `frozen`, which says the limit is the run's own as the runner read it
+            # once at startup: it keeps the limit it was given, or none where the run froze none, and
+            # the file is not read for it. The run's tie holds the review to it, as it holds every review.
+            (root / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("20000")) + "\n")
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
+                for marked, limit in ((["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", "40000", review_output.FROZEN], 40000),
+                                      (["1", "max", "/tmp/repo", "claude", "claude-sonnet-5-5", review_output.NO_LIMIT, review_output.FROZEN], None),
+                                      (["1", "regular", "/tmp/repo", "claude", "claude-sonnet-5-5", "20000", review_output.FROZEN], 20000)):
+                    with self.subTest(arguments=marked):
+                        self.assertEqual(review_output.review_setup(root, marked),
+                                         (sonnet, {}, "Claude Code login (claude.ai)", marked[1], "/tmp/repo", limit))
+            # The reviewer is still checked before it.
+            with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo", "codex", "gpt-6.2-sol", "40000", review_output.FROZEN])
+            self.assertEqual(str(refused.exception), changed)
+            asked.assert_not_called()
+            # One started by hand, which gives no such word, reads the file as it stands: it runs within
+            # the limit the file now names, and is refused a limit on its command line that is not it.
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
+                self.assertEqual(review_output.review_setup(root, ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5"]),
+                                 (sonnet, {}, "Claude Code login (claude.ai)", "mid", "/tmp/repo", 20000))
+            with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", "40000"])
+            self.assertEqual(str(refused.exception),
+                             "this run froze a prompt limit of 20000 tokens and the command line gives 40000, so its reviews "
+                             "would not all run within one limit. Start the review without a limit, or prepare a new run "
+                             "directory for another.")
+            asked.assert_not_called()
+            (root / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("40000")) + "\n")
+            # The runner says `none` where the run froze none when it started. A limit file in the run
+            # by then is refused before the provider is asked; without one the review runs within the
+            # pinned package's own limit. The reviewer is still checked first.
+            appeared = ("this review was started as one of a run that froze no prompt limit, and the run now holds one of "
+                        "40000 tokens, so its reviews would not all run within one limit. Restore the run to how it was "
+                        "prepared, or prepare a new run directory.")
+            with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", "none"])
+            self.assertEqual(str(refused.exception), appeared)
+            asked.assert_not_called()
+            with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo", "codex", "gpt-6.2-sol", "none"])
+            self.assertEqual(str(refused.exception), changed)
+            asked.assert_not_called()
+            for bad in ("", "40000", '{"max_input_tokens": "40000"}', '{"max_input_tokens": 0}'):
+                with self.subTest(bad=bad):
+                    (root / review_output.LIMIT).write_text(bad)
+                    with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                        review_output.review_setup(root, ["1", "mid", "/tmp/repo"])
+                    self.assertEqual(str(refused.exception),
+                                     "prompt-limit.json in this run is not a prompt limit. Fix it, or prepare a new run directory.")
+                    with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                        review_output.review_setup(root, ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", "none"])
+                    self.assertEqual(str(refused.exception),
+                                     "prompt-limit.json in this run is not a prompt limit. Fix it, or prepare a new run directory.")
+                    asked.assert_not_called()
+                    # The runner's reading is kept as given: the file is not read for it.
+                    with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
+                        self.assertEqual(review_output.review_setup(root, ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5",
+                                                                          "none", review_output.FROZEN]),
+                                         (sonnet, {}, "Claude Code login (claude.ai)", "mid", "/tmp/repo", None))
+            # A limit file that cannot be read, as a directory of its name is, ends the review the
+            # same way, with the system's reason, and with the provider not asked.
+            (root / review_output.LIMIT).unlink()
+            (root / review_output.LIMIT).mkdir()
+            with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo"])
+            self.assertEqual(str(refused.exception),
+                             f"prompt-limit.json in this run cannot be read ({self.unreadable(root / review_output.LIMIT)}). "
+                             "Fix it, or prepare a new run directory.")
+            asked.assert_not_called()
+            # The runner read it before it became unreadable: the review keeps what it was given.
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
+                self.assertEqual(review_output.review_setup(root, ["1", "regular", "/tmp/repo", "claude", "claude-sonnet-5-5", "40000",
+                                                                  review_output.FROZEN]),
+                                 (sonnet, {}, "Claude Code login (claude.ai)", "regular", "/tmp/repo", 40000))
+            (root / review_output.LIMIT).rmdir()
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
+                for said_none in (["1", "max", "/tmp/repo", "claude", "claude-sonnet-5-5", review_output.NO_LIMIT],
+                                  ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", review_output.NO_LIMIT]):
+                    with self.subTest(arguments=said_none):
+                        self.assertEqual(review_output.review_setup(root, said_none),
+                                         (sonnet, {}, "Claude Code login (claude.ai)", said_none[1], "/tmp/repo", None))
+            # Only the runner's word is `none`: anything else that is not a number of tokens is no limit.
+            for bad in ("None", "NONE", "none ", " none", "nones"):
+                with self.subTest(bad=bad), patch.object(review_output, "signed_in") as asked, \
+                        self.assertRaises(ValueError) as refused:
+                    review_output.review_setup(root, ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", bad])
+                self.assertEqual(str(refused.exception), review_output.USAGE)
+                asked.assert_not_called()
             # Nothing is tied yet: the review ties its run after this, once the pinned package is checked.
             self.assertFalse((root / review_output.BOUND).exists())
             # The tie is created once, and a tied run is not scanned for receipts again.
@@ -1337,14 +1889,106 @@ class ReviewerConfiguration(unittest.TestCase):
                 patch.object(run.subprocess, "run", return_value=type("Done", (), {"returncode": 0})()), \
                 patch.object(run.procgroup, "run", side_effect=start):
             run.review(0)
-        # A case, a tier and a checkout, then the reviewer this run started with. No login travels to
-        # a review: it asks its provider CLI itself.
+        # A case, a tier and a checkout, then the reviewer this run started with and `none` for the
+        # prompt limit, as this run froze none when the runner started. No login travels to a review:
+        # it asks its provider CLI itself.
         script = str(Path(tmp) / "review.py")
         self.assertEqual([args[:4] for args in started], [[sys.executable, script, "0", "regular"], [sys.executable, script, "0", "max"]])
-        self.assertEqual([args[5:] for args in started], [["codex", "gpt-6.2-sol"]] * 2)
-        self.assertTrue(all(len(args) == 7 and args[4].endswith("/repo") for args in started))
+        # `frozen` says the limit is the run's own as the runner read it once at startup.
+        self.assertEqual([args[5:] for args in started], [["codex", "gpt-6.2-sol", "none", "frozen"]] * 2)
+        self.assertTrue(all(len(args) == 9 and args[4].endswith("/repo") for args in started))
         self.assertEqual([options["env"] for options in options_seen], [run.env, run.env])
         self.assertNotIn("login", json.dumps(run.env))
+
+    def test_the_runner_starts_each_review_within_the_prompt_limit_its_run_froze(self):
+        import contextlib
+        import io
+        import run
+        case = {"nwo": "octo/cat", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        started, printed = [], io.StringIO()
+        def start(args, **options):
+            started.append(args)
+            return 0
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
+                patch.object(run, "reviewer", sonnet), patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
+                patch.object(run, "limit", "40000"), patch.object(run.procgroup, "run", side_effect=start), \
+                patch.object(run.subprocess, "run", return_value=type("Done", (), {"returncode": 0})()), \
+                contextlib.redirect_stdout(printed):
+            run.review(0)
+        # The reviewer this run started with, then the limit its preparation froze: on both tiers, as
+        # the text the review's command line takes it in.
+        self.assertEqual([args[5:] for args in started], [["claude", "claude-sonnet-5-5", "40000", "frozen"]] * 2)
+        self.assertTrue(all(len(args) == 9 and args[4].endswith("/repo") for args in started))
+        # Each review says which limit it runs within.
+        self.assertEqual(printed.getvalue().splitlines(),
+                         ["[1/1] octo_cat_1-bbbbbbbb regular within 40000 tokens Claude Code claude-sonnet-5-5",
+                          "[1/1] octo_cat_1-bbbbbbbb max within 40000 tokens Claude Code claude-sonnet-5-5"])
+
+    def test_a_run_reads_at_startup_the_prompt_limit_it_froze_and_refuses_one_that_is_no_limit(self):
+        import contextlib
+        import io
+        import run
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        refused = "prompt-limit.json in this run is not a prompt limit. Fix it, or prepare a new run directory."
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "assay-pin.json").write_text("{}")
+            (root / "manifest.json").write_text(json.dumps([{}] * 219))
+            (root / "reviewer.json").write_text(json.dumps(sonnet))
+            seen = []
+            def start():
+                # The runner on this run directory, its reviews replaced by a record of the limit each
+                # was started with. What the runner read is kept off the other tests, which start
+                # reviews without it. It answers with how the run ended and how often the login was asked.
+                seen.clear()
+                run.stop.clear()
+                run.cases.clear()
+                outcome = None
+                with patch.object(run, "limit", None), patch.object(run, "root", root), \
+                        patch.object(run, "signed_in", return_value="Claude Code login (claude.ai)") as login, \
+                        patch.object(run, "review", lambda index: seen.append(run.limit)), \
+                        patch.object(run.procgroup, "exit_on_signals"), patch.object(sys, "argv", ["run.py", "0"]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        run.main()
+                    except SystemExit as stopped:
+                        outcome = stopped.code
+                return outcome, login.call_count
+            # A run prepared without a limit, as every run prepared before the option existed, leaves
+            # each review to the limit the pinned package reads from its own settings.
+            self.assertEqual(start(), (None, 1))
+            self.assertEqual(seen, [None])
+            # What preparation writes is what the runner reads.
+            (root / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("40000")) + "\n")
+            self.assertEqual(review_output.load_limit(root), "40000")
+            self.assertEqual(start(), (None, 1))
+            self.assertEqual(seen, ["40000"])
+            # A file that is not a prompt limit ends the run at startup with one sentence that names
+            # the file: before the provider is asked for its login, and before any review.
+            for bad in ("", "not json", "40000", "[]", "[40000]", "{}", '{"max_input_tokens": "40000"}',
+                        '{"max_input_tokens": 40000.0}', '{"max_input_tokens": true}', '{"max_input_tokens": 0}',
+                        '{"max_input_tokens": -5}', '{"max_input_tokens": null}', '{"max_input_tokens": 40000, "tier": "mid"}',
+                        '{"prompt_limit": 40000}'):
+                with self.subTest(bad=bad):
+                    (root / review_output.LIMIT).write_text(bad)
+                    self.assertEqual(start(), (refused, 0))
+                    self.assertEqual(seen, [])
+            # A limit file that is there and cannot be read, as a directory of its name is, ends the
+            # run the same way, with the system's reason.
+            (root / review_output.LIMIT).unlink()
+            (root / review_output.LIMIT).mkdir()
+            self.assertEqual(start(), (f"prompt-limit.json in this run cannot be read ({self.unreadable(root / review_output.LIMIT)}). "
+                                       "Fix it, or prepare a new run directory.", 0))
+            self.assertEqual(seen, [])
+            (root / review_output.LIMIT).rmdir()
+            # A limit is a whole number of tokens, one at the least, in the digits a command line takes.
+            for bad in ("", "0", "-5", "+5", "4 000", "40,000", "٤٠٠٠٠", "40000.0", " 40000", "40000\n", None, ["40000"], 40000):
+                with self.subTest(bad=bad), self.assertRaises(ValueError) as stopped:
+                    review_output.frozen_limit(bad)
+                self.assertEqual(str(stopped.exception), "a prompt limit is a whole number of tokens, one at the least")
+            self.assertEqual(review_output.frozen_limit("1"), {"max_input_tokens": 1})
+            self.assertEqual(review_output.frozen_limit("040000"), {"max_input_tokens": 40000})
 
     def test_a_review_runs_from_a_staged_run_and_ties_it_only_once_it_can_review(self):
         # `review.py` as the runner starts it, from a staged run. The pinned reviewer and the provider
@@ -1416,6 +2060,7 @@ class ReviewerConfiguration(unittest.TestCase):
                 "        (Path(__file__).resolve().parents[1] / 'reviewer-bound.json').write_text(json.dumps(outcome['retie']))\n"
                 "    print(json.dumps({'state': outcome['state'], 'model_invocations': 1, 'argv': sys.argv[1:], 'case': bench.case,\n"
                 "                      'error': outcome.get('error'),\n"
+                "                      'base_input_tokens': outcome['base_input_tokens'] if 'base_input_tokens' in outcome else 6000,\n"
                 "                      'settings': {k: os.environ.get(k) for k in ('REVIEW_PROVIDER', 'REVIEW_AUTH_MODE', 'REVIEW_MODEL')},\n"
                 "                      'findings': [{'path': 'a.py', 'line': 3, 'title': 'Unused import', 'message': 'Remove it.'}] if outcome['state'] == 'reviewed' else []}))\n"
                 "    return 0\n")
@@ -1536,7 +2181,7 @@ class ReviewerConfiguration(unittest.TestCase):
             outcome_is(state="reviewed", wait_for=str(end_now), started=str(reviewing))
             stopped = start()
             reviewing_is(stopped)
-            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=None))
             stopped.send_signal(signal.SIGTERM)
             ended = stopped.communicate(timeout=120)
             self.assertEqual((stopped.returncode, ended[0].strip(), ended[1].strip()), (143, "", ""))
@@ -1547,7 +2192,7 @@ class ReviewerConfiguration(unittest.TestCase):
             reviewing.unlink()
             slow = start()
             reviewing_is(slow)
-            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=None))
             # A review refused at its claim gives no account. With reviewer.json changed while it was
             # starting (the provider CLI is asked between its two reads), the running review's count
             # is not given up on its behalf.
@@ -1564,16 +2209,16 @@ class ReviewerConfiguration(unittest.TestCase):
                                  "from one reviewer. Start the review again."))
             self.assertFalse(Path(tmp, "switch").exists())
             (run / "reviewer.json").write_text(json.dumps(sonnet))
-            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=None))
             reviewing.unlink()
             stopped = start()
             reviewing_is(stopped)
-            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=2))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=2, limit=None))
             stopped.send_signal(signal.SIGTERM)
             ended = stopped.communicate(timeout=120)
             self.assertEqual((stopped.returncode, ended[0].strip(), ended[1].strip()), (143, "", ""))
             self.assertEqual(len(attempts()), kept)
-            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=None))
             end_now.touch()
             out, err = slow.communicate(timeout=120)
             self.assertEqual((slow.returncode, out.strip()), (0, f"{key} regular: reviewed, 1 findings"), err)
@@ -1622,7 +2267,7 @@ class ReviewerConfiguration(unittest.TestCase):
             outcome_is(state="reviewed", wait_for=str(end_now), started=str(reviewing))
             stopped = start()
             reviewing_is(stopped)
-            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=None))
             stopped.send_signal(signal.SIGINT)
             ended = stopped.communicate(timeout=120)
             self.assertEqual((stopped.returncode, ended[0].strip(), ended[1].strip()), (130, "", ""))
@@ -1658,8 +2303,8 @@ class ReviewerConfiguration(unittest.TestCase):
                 # and gives it time to be answered before the wrapper goes on.
                 return f"original = review_output.{name}\n" + asked + f"review_output.{name} = asked\n"
             interrupted = under_a_driver(wrapped("bind_reviewer",
-                                         "def asked(root, reviewer):\n"
-                                         "    original(root, reviewer)\n"
+                                         "def asked(root, reviewer, limit):\n"
+                                         "    original(root, reviewer, limit)\n"
                                          "    Path(os.environ['HOME'], 'claim-taken').touch()\n"
                                          "    os.kill(os.getpid(), signal.SIGINT)\n"
                                          "    for _ in range(1000):\n"
@@ -1696,11 +2341,11 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertTrue(held.wait(20))
             try:
                 stopped = under_a_driver(wrapped("bind_reviewer",
-                                      "def asked(root, reviewer):\n"
+                                      "def asked(root, reviewer, limit):\n"
                                       "    os.kill(os.getpid(), signal.SIGINT)\n"
                                       "    for _ in range(1000):\n"
                                       "        pass\n"
-                                      "    return original(root, reviewer)\n"), timeout=20)
+                                      "    return original(root, reviewer, limit)\n"), timeout=20)
             finally:
                 release.set()
             thread.join(20)
@@ -1723,7 +2368,7 @@ class ReviewerConfiguration(unittest.TestCase):
                                        "    return original(*arguments)\n"))
                 self.assertEqual((ended.returncode, ended.stdout.strip(), ended.stderr.strip()),
                                  (0, f"{key} regular: reviewed, 1 findings", ""), name)
-                self.assertEqual(json.loads(bound.read_text()), sonnet, name)
+                self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=None), name)
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)
             # From the end of its steps to the end of the review, a request is dropped wherever in
@@ -1753,7 +2398,7 @@ class ReviewerConfiguration(unittest.TestCase):
                 bound.unlink(missing_ok=True)
                 ended = under_a_driver(driver)
                 self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, f"{key} regular: reviewed, 1 findings\n", ""))
-                self.assertEqual(json.loads(bound.read_text()), sonnet)
+                self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=None))
             # One answered there and another sent while the account is given are both dropped.
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)
@@ -1764,7 +2409,7 @@ class ReviewerConfiguration(unittest.TestCase):
                                   "        pass\n"
                                   "    return original(*arguments)\n"))
             self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, f"{key} regular: reviewed, 1 findings\n", ""))
-            self.assertEqual(json.loads(bound.read_text()), sonnet)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=None))
             # Two answered at that line are both dropped, and the account is given once.
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)
@@ -1780,7 +2425,7 @@ class ReviewerConfiguration(unittest.TestCase):
                 "        review.terminate(signal.SIGTERM, frame)\n"))
             self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, f"{key} regular: reviewed, 1 findings\n", ""))
             self.assertEqual(Path(tmp, "accounts").read_text(), "given\n")
-            self.assertEqual(json.loads(bound.read_text()), sonnet)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=None))
             # A review ending behind another that holds the claim lock waits for a time set for the
             # test and then ends with one sentence, which says its count is kept and how the run is
             # repaired. A request sent meanwhile cannot end the wait, so the wait ends by itself: it
@@ -1812,13 +2457,13 @@ class ReviewerConfiguration(unittest.TestCase):
                              (1, "", "another review has held this run's claim lock for 2 seconds without letting it go, so this "
                               "review ends with its count kept. Once no Claude Code claude-sonnet-5-5 review is running in the "
                               "run, remove reviewer-bound.json by hand."))
-            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=None))
             # A holder that lets go before then is waited for, and the review ends as the review it was.
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)
             ended = under_a_driver(behind_a_holder_that_holds_for(0.5, ""))
             self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, f"{key} regular: reviewed, 1 findings\n", ""))
-            self.assertEqual(json.loads(bound.read_text()), sonnet)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=None))
             # A review refused at its claim, while another of its reviewer's reviews is running, has
             # no account to give. A request kept while its claim was being taken is not answered over
             # the refusal: the review ends with the refusal said, and leaves the running review's count
@@ -1853,11 +2498,11 @@ class ReviewerConfiguration(unittest.TestCase):
             while not reading.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertTrue(reading.exists(), slow.communicate(timeout=120)[1] if slow.poll() is not None else "not started")
-            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=None))
             outcome_is(state="error", error="model not found")
             failed = review()
             self.assertEqual(failed.returncode, 2)
-            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1, limit=None))
             (run / "reviewer.json").write_text(json.dumps(opus))
             refused = review()
             self.assertEqual((refused.returncode, refused.stderr.strip()),
@@ -1867,7 +2512,7 @@ class ReviewerConfiguration(unittest.TestCase):
             let_go.touch()
             out, err = slow.communicate(timeout=120)
             self.assertEqual((slow.returncode, out.strip()), (0, f"{key} regular: reviewed, 1 findings"), err)
-            self.assertEqual(json.loads(bound.read_text()), sonnet)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=None))
             self.assertEqual(len(attempts()), 2)
             (run / "reviewer.json").write_text(json.dumps(sonnet))
             outcome_is(state="reviewed")
@@ -1904,9 +2549,15 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(len(attempts()), 4)
             self.assertEqual(tied_reviewer(run), sonnet)
             outcome_is(state="reviewed")
-            # A run that froze a prompt limit has the runner pass it, and the review runs at the mid tier
-            # within it: its tier's budget is a multiple of that limit, and its publication is read with
-            # the reviews of the run.
+            # An empty run again, for the reviews that follow.
+            shutil.rmtree(run / "regular")
+            bound.unlink()
+            # A run that froze a prompt limit before its first review. Started as its runner starts a
+            # review, with the limit after the reviewer, the review runs at the mid tier within it: its
+            # tier's budget is a multiple of that limit, its receipt names the limit, and its
+            # publication is read with the reviews of the run. The first review ties the run to the
+            # limit, as it does to the reviewer.
+            (run / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("40000")) + "\n")
             mid = subprocess.run([sys.executable, str(run / "review.py"), "0", "mid", str(repo), *started, "40000"], cwd=tmp,
                                  env={"PATH": f"{provider}:{git_directory}:/usr/bin:/bin", "HOME": tmp},
                                  capture_output=True, text=True, timeout=120)
@@ -1916,10 +2567,194 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(receipt["argv"][-8:],
                              ["--tier", "mid", "--model", "claude-sonnet-5-5", "--cache-dir", str(repo.parent / "state-mid" / "cache"),
                               "--max-input-tokens", "40000"])
-            self.assertEqual(receipt["benchmark"]["requested_tier"], "mid")
+            self.assertEqual((receipt["benchmark"]["requested_tier"], receipt["benchmark"]["prompt_limit"]), ("mid", 40000))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=40000))
             candidate = json.loads((run / "mid" / "findings" / (key + ".json")).read_text())
             self.assertEqual((candidate["agent"], candidate["findings"][0]["producer"]),
                              ("assay-mid-claude-sonnet-5-5", "assay-mid-claude-sonnet-5-5"))
+            # A review started by hand, with a case, a tier and a checkout only, runs within the limit
+            # the run froze. The same one given on the command line changes nothing.
+            for chosen in ((), started, (*started, "40000")):
+                with self.subTest(chosen=chosen):
+                    before = set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json"))
+                    by_hand = subprocess.run([sys.executable, str(run / "review.py"), "0", "mid", str(repo), *chosen], cwd=tmp,
+                                             env={"PATH": f"{provider}:{git_directory}:/usr/bin:/bin", "HOME": tmp},
+                                             capture_output=True, text=True, timeout=120)
+                    self.assertEqual((by_hand.returncode, by_hand.stdout.strip()), (0, f"{key} mid: reviewed, 1 findings"),
+                                     by_hand.stderr)
+                    written = set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json"))
+                    self.assertEqual(len(written - before), 1)
+                    receipt = json.loads(next(iter(written - before)).read_text())
+                    self.assertEqual(receipt["argv"][-2:], ["--max-input-tokens", "40000"])
+                    self.assertEqual(receipt["benchmark"]["prompt_limit"], 40000)
+            # Another limit on the command line is refused before the provider is asked for its login,
+            # and nothing is written.
+            conflict = ("this run froze a prompt limit of 40000 tokens and the command line gives 20000, so its reviews "
+                        "would not all run within one limit. Start the review without a limit, or prepare a new run "
+                        "directory for another.")
+            before = set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json"))
+            refused = review(False, repo, *started, "20000")
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()), (1, "", conflict))
+            # A limit file that is not one ends a review started by hand the same way.
+            (run / review_output.LIMIT).write_text("40000")
+            refused = review(False, repo)
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
+                             (1, "", "prompt-limit.json in this run is not a prompt limit. Fix it, or prepare a new run directory."))
+            # A limit file that cannot be read, as a directory of its name is, the same way.
+            (run / review_output.LIMIT).unlink()
+            (run / review_output.LIMIT).mkdir()
+            refused = review(False, repo)
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
+                             (1, "", f"prompt-limit.json in this run cannot be read ({self.unreadable(run / review_output.LIMIT)}). "
+                                     "Fix it, or prepare a new run directory."))
+            (run / review_output.LIMIT).rmdir()
+            # A reviewer.json that cannot be read ends a review the same way.
+            (run / "reviewer.json").unlink()
+            (run / "reviewer.json").mkdir()
+            refused = review(True, repo)
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
+                             (1, "", f"reviewer.json in this run cannot be read ({self.unreadable(run / 'reviewer.json')})"))
+            (run / "reviewer.json").rmdir()
+            (run / "reviewer.json").write_text(json.dumps(sonnet))
+            # A limit file that appeared after the runner read none ends the review the runner
+            # started, with one sentence and nothing written.
+            (run / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("40000")) + "\n")
+            before = set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json"))
+            refused = review(False, repo, *started, "none")
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
+                             (1, "", "this review was started as one of a run that froze no prompt limit, and the run now holds "
+                                     "one of 40000 tokens, so its reviews would not all run within one limit. Restore the run "
+                                     "to how it was prepared, or prepare a new run directory."))
+            self.assertEqual(set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json")), before)
+            # The limit file is removed while the run goes on. A review the runner started keeps the
+            # limit it was given, and publishes within it.
+            (run / review_output.LIMIT).unlink()
+            before = set(attempts())
+            kept = review(True, repo, *started, "40000")
+            self.assertEqual((kept.returncode, kept.stdout.strip()), (0, f"{key} regular: reviewed, 1 findings"), kept.stderr)
+            written = set(attempts())
+            self.assertEqual(len(written - before), 1)
+            receipt = json.loads(next(iter(written - before)).read_text())
+            self.assertEqual((receipt["argv"][-2:], receipt["benchmark"]["prompt_limit"]), (["--max-input-tokens", "40000"], 40000))
+            # Changed to another limit while the run goes on. A review the runner started, told that its
+            # limit is the run's own as the runner read it, keeps the 40000 it was given and publishes
+            # within it. One started by hand then reads the file as it stands, would run within 20000
+            # tokens, and is refused by the tie before any model work.
+            (run / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("20000")) + "\n")
+            before = set(attempts())
+            kept = review(True, repo, *started, "40000", review_output.FROZEN)
+            self.assertEqual((kept.returncode, kept.stdout.strip()), (0, f"{key} regular: reviewed, 1 findings"), kept.stderr)
+            written = set(attempts())
+            self.assertEqual(len(written - before), 1)
+            receipt = json.loads(next(iter(written - before)).read_text())
+            self.assertEqual((receipt["argv"][-2:], receipt["benchmark"]["prompt_limit"]), (["--max-input-tokens", "40000"], 40000))
+            changed = review(True, repo)
+            self.assertEqual((changed.returncode, changed.stdout, changed.stderr.strip()),
+                             (1, "", "this run is tied to a prompt limit of 40000 tokens, and this review would run within "
+                                     "20000 tokens. Prepare a new run directory for another limit."))
+            self.assertEqual(set(attempts()), written)
+            (run / review_output.LIMIT).unlink()
+            # A review started by hand then has no limit to read, and would run within the pinned
+            # package's own limit, as would one the runner started where it read none. The run is tied
+            # to another limit: each ends with one sentence before any model work, and writes nothing.
+            another = ("this run is tied to a prompt limit of 40000 tokens, and this review would run within the limit the "
+                       "pinned package reads from its own settings. Prepare a new run directory for another limit.")
+            for chosen in ((), (*started, "none")):
+                with self.subTest(chosen=chosen):
+                    before = set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json"))
+                    refused = review(True, repo, *chosen)
+                    self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()), (1, "", another))
+                    self.assertEqual(set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json")), before)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=40000))
+            # The run is tied to another limit while a review is reviewing: it publishes nothing.
+            outcome_is(state="reviewed", retie=dict(sonnet, limit=20000))
+            before = set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json"))
+            refused = review(True, repo, *started, "40000")
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
+                             (1, "", "this run is tied to a prompt limit of 20000 tokens, and this review would run within "
+                                     "40000 tokens. Prepare a new run directory for another limit."))
+            self.assertEqual(set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json")), before)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=20000))
+            # A run that froze no prompt limit, from its start.
+            shutil.rmtree(run / "regular")
+            shutil.rmtree(run / "mid")
+            bound.unlink()
+            outcome_is(state="reviewed")
+            before = set(attempts())
+            none_frozen = review(True, repo, *started, "none", review_output.FROZEN)
+            self.assertEqual((none_frozen.returncode, none_frozen.stdout.strip()), (0, f"{key} regular: reviewed, 1 findings"),
+                             none_frozen.stderr)
+            written = set(attempts())
+            self.assertEqual(len(written - before), 1)
+            receipt = json.loads(next(iter(written - before)).read_text())
+            self.assertNotIn("--max-input-tokens", receipt["argv"])
+            self.assertIsNone(receipt["benchmark"]["prompt_limit"])
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=None))
+            # A review started by hand runs within the pinned package's own limit as well.
+            by_hand = review(True, repo)
+            self.assertEqual((by_hand.returncode, by_hand.stdout.strip()), (0, f"{key} regular: reviewed, 1 findings"),
+                             by_hand.stderr)
+            # Each was configured by the package with the same limit, which each receipt names. One
+            # started by hand in an environment that set the package's own limit is configured with
+            # another: it has reviewed by then, and publishes nothing. It ends with one sentence, and
+            # leaves the tie and every attempt as they were.
+            self.assertEqual({json.loads(path.read_text())["base_input_tokens"] for path in attempts()}, {6000})
+            outcome_is(state="reviewed", base_input_tokens=50000)
+            before = set(attempts())
+            refused = review(True, repo)
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
+                             (1, "", "this run's reviews were configured with a prompt limit of 6000 tokens, and this review "
+                                     "was configured with 50000 tokens. Prepare a new run directory for another limit."))
+            self.assertEqual(set(attempts()), before)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=None))
+            outcome_is(state="reviewed")
+            # A limit file added while the runner goes on is not adopted and ends none of its reviews:
+            # the next one the runner started, told the run froze none, publishes within the package's
+            # own limit as the first did. One started by hand then reads the file, would run within
+            # 40000 tokens, and is refused by the tie; one told the run froze none without the runner's
+            # word is refused by the file.
+            (run / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("40000")) + "\n")
+            before = set(attempts())
+            kept = review(True, repo, *started, "none", review_output.FROZEN)
+            self.assertEqual((kept.returncode, kept.stdout.strip()), (0, f"{key} regular: reviewed, 1 findings"), kept.stderr)
+            written = set(attempts())
+            self.assertEqual(len(written - before), 1)
+            receipt = json.loads(next(iter(written - before)).read_text())
+            self.assertEqual((receipt["argv"][-6:], receipt["benchmark"]["prompt_limit"]),
+                             (["--tier", "regular", "--model", "claude-sonnet-5-5", "--cache-dir", str(repo.parent / "state-regular" / "cache")], None))
+            for chosen, said in (((), "this run is tied to no prompt limit, and this review would run within 40000 tokens. Prepare "
+                                        "a new run directory for another limit."),
+                                 ((*started, "none"), "this review was started as one of a run that froze no prompt limit, and the run "
+                                                      "now holds one of 40000 tokens, so its reviews would not all run within one "
+                                                      "limit. Restore the run to how it was prepared, or prepare a new run directory.")):
+                with self.subTest(chosen=chosen):
+                    refused = review(chosen == (), repo, *chosen)
+                    self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()), (1, "", said))
+            self.assertEqual(set(attempts()), written)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=None))
+            (run / review_output.LIMIT).unlink()
+            # A limit given beside the reviewer, as another rig's runner gives the limit its own record
+            # froze, would run within 40000 tokens in a run tied to none: refused at the claim, with
+            # nothing written.
+            before = set(attempts())
+            refused = review(True, repo, *started, "40000")
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
+                             (1, "", "this run is tied to no prompt limit, and this review would run within 40000 tokens. "
+                                     "Prepare a new run directory for another limit."))
+            self.assertEqual(set(attempts()), before)
+            # A run of another rig, which gives its reviews the limit its own record froze and keeps
+            # no limit file: the first review ties the run to that limit, and a review started by hand
+            # then, which would run within the pinned package's own limit, is refused as above.
+            shutil.rmtree(run / "regular")
+            bound.unlink()
+            frozen_elsewhere = review(True, repo, *started, "40000")
+            self.assertEqual((frozen_elsewhere.returncode, frozen_elsewhere.stdout.strip()),
+                             (0, f"{key} regular: reviewed, 1 findings"), frozen_elsewhere.stderr)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, limit=40000))
+            before = set(attempts())
+            refused = review(True, repo)
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()), (1, "", another))
+            self.assertEqual(set(attempts()), before)
 
     def test_the_last_review_to_end_without_a_published_one_gives_an_empty_run_s_tie_back(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
@@ -2023,7 +2858,7 @@ class ReviewerConfiguration(unittest.TestCase):
             bound.write_text(json.dumps(dict(sonnet, running=1)))
             with patch.object(review_output, "read_tie", side_effect=FileNotFoundError):
                 review_output.end_review(root, sonnet, False)
-                self.assertFalse(review_output.check_tie(root, sonnet))
+                self.assertIs(review_output.check_tie(root, sonnet), False)
                 with self.assertRaises(ValueError) as refused:
                     publish(sonnet)
             self.assertTrue(str(refused.exception).startswith("reviewer-bound.json was removed while this review was reviewing"))
@@ -2039,7 +2874,7 @@ class ReviewerConfiguration(unittest.TestCase):
             with patch.object(review_output, "read_tie", removed_once):
                 review_output.bind_reviewer(root, sonnet)
             self.assertEqual(len(reads), 1)
-            self.assertTrue(review_output.check_tie(root, sonnet))
+            self.assertIsNot(review_output.check_tie(root, sonnet), False)
             self.assertEqual(tie(), dict(sonnet, running=1))
             # One removed as the last count is given up is already given back.
             with patch.object(Path, "unlink", side_effect=FileNotFoundError):
