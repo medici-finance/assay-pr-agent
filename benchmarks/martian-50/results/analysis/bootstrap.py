@@ -14,7 +14,7 @@ import random
 import sys
 from pathlib import Path
 
-from checks import load_verified_judgments, parse_labeled_args, roster_of, validate_judge_name, verify_matching_provenance
+from checks import load_verified_judgments, parse_labeled_args, validate_judge_name, verify_matching_benchmark, verify_matching_provenance
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 RUNS = parse_labeled_args(
@@ -27,12 +27,13 @@ LABELS = [l for l, _ in RUNS]
 STRICT = {"bug", "security", "concurrency", "data", "api"}
 
 
-def per_pr(folder, roster):
-    """(strict TP, FP, strict FN) for each PR in `roster`, after validating judgment provenance
-    under shared judge and publication locks."""
+def per_pr(folder):
+    """(strict TP, FP, strict FN) for each PR, after validating manifest, live reviews, frozen
+    benchmark digests and judgment provenance under shared judge and publication locks."""
     run = BASE / folder
-    snap = load_verified_judgments(run, folder, JUDGE, roster, require_claude=False)
+    snap = load_verified_judgments(run, folder, JUDGE, require_claude=False)
     export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
+    revisions, benchmark = snap["revisions"], snap["benchmark"]
     tool = export["tool"]
     cats = {}
     for f in (run / "martian/offline/golden_comments").glob("*.json"):
@@ -53,16 +54,15 @@ def per_pr(folder, roster):
         strict_golden.update(tps)
         strict_golden.update(fns)
         out[url] = (len(tps), r["fp"], len(fns))
-    return out, strict_golden, provenance
+    return out, strict_golden, provenance, revisions, benchmark
 
 
-rosters = {label: roster_of(BASE / folder, folder) for label, folder in RUNS}
-base_roster = rosters[LABELS[0]]
+loaded = {label: per_pr(folder) for label, folder in RUNS}
+base_roster = loaded[LABELS[0]][3]
 for label in LABELS[1:]:
-    if rosters[label] != base_roster:
+    if loaded[label][3] != base_roster:
         sys.exit(f"{label} froze different pull requests or revisions than {LABELS[0]}; only runs on the same frozen "
                  "roster can be bootstrapped together")
-loaded = {label: per_pr(folder, rosters[label]) for label, folder in RUNS}
 verify_matching_provenance([(label, loaded[label][2]) for label in LABELS])
 data = {label: row[0] for label, row in loaded.items()}
 base_golden = loaded[LABELS[0]][1]
@@ -70,6 +70,7 @@ for label in LABELS[1:]:
     if loaded[label][1] != base_golden:
         sys.exit(f"{label} judged different strict golden comments than {LABELS[0]}; only runs on the same golden "
                  "comments can be bootstrapped together")
+verify_matching_benchmark([(label, loaded[label][4]) for label in LABELS])
 urls = sorted(base_roster)
 
 

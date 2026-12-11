@@ -547,6 +547,49 @@ class Roster(unittest.TestCase):
             self.assertEqual(roster.pull("octo/cat", 1)["head"], "b" * 40)
         self.assertEqual(calls, [["gh", "api", "--hostname", "github.com", "repos/octo/cat/pulls/1"]])
 
+    def test_concurrent_roster_build_is_serialized_by_freeze_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            martian, run_dir = Path(tmp, "martian"), Path(tmp, "run")
+            benchmark(martian)
+            run_dir.mkdir()
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            # While another process holds freeze.lock, build refuses immediately without writing anything.
+            holder = lock_holder(self, run_dir / roster.FREEZE_LOCK)
+            with on_github(), self.assertRaises(SystemExit) as stopped:
+                roster.build(run_dir, martian, [], "regular", roster.JUDGES)
+            self.assertIn("another command is already freezing", str(stopped.exception))
+            self.assertFalse((run_dir / "freeze.json").exists())
+            self.assertFalse((run_dir / "manifest.json").exists())
+            holder.kill()
+            holder.wait()
+
+            # If a review appears in the run directory mid-build (while pulling PR revisions),
+            # the recheck before publishing refuses to overwrite the directory.
+            dropped = [False]
+
+            def pull_dropping_review(nwo, number):
+                if not dropped[0]:
+                    dropped[0] = True
+                    receipts = run_dir / "regular/receipts"
+                    receipts.mkdir(parents=True, exist_ok=True)
+                    (receipts / "early.json").write_text("{}")
+                return github(nwo, number)
+
+            with on_github(pull=pull_dropping_review), self.assertRaises(SystemExit) as stopped:
+                roster.build(run_dir, martian, [], "regular", roster.JUDGES)
+            self.assertIn("holds reviews on the regular tier and no freeze", str(stopped.exception))
+            self.assertFalse((run_dir / "manifest.json").exists())
+            self.assertFalse((run_dir / "freeze.json").exists())
+
+            # Once clean and unlocked, build succeeds and freezes the directory.
+            shutil.rmtree(run_dir / "regular")
+            with on_github():
+                freeze = roster.build(run_dir, martian, [], "regular", roster.JUDGES)
+            self.assertEqual(freeze["cases"], 50)
+            self.assertTrue((run_dir / "freeze.json").exists())
+            self.assertTrue((run_dir / "manifest.json").exists())
+
 
 def reviewed(run_dir, key, findings, agent, state="reviewed", tier="regular"):
     report = {"state": state, "findings": findings, "benchmark": {
@@ -2515,6 +2558,158 @@ class Scoring(unittest.TestCase):
                 checks.read_report_pair(d3 / "own-results.json", d3 / "own-results.md", "run-z")
             self.assertIn("do not match one report generation", str(stopped.exception))
 
+    def test_legacy_report_pair_migration_never_tears_on_interruption(self):
+        spec = importlib.util.spec_from_file_location(
+            "checks", Path(__file__).with_name("results") / "analysis" / "checks.py"
+        )
+        checks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checks)
+        orig_ensure = roster._ensure_symlink
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Part 1: publish_pair over legacy regular files interrupted between JSON and MD symlink conversion.
+            d = Path(tmp, "legacy-pub")
+            d.mkdir()
+            (d / "own-results.json").write_text(json.dumps({"cases": 1, "version": "old"}))
+            (d / "own-results.md").write_text("# Old report\n")
+
+            new_rec = {"cases": 2, "version": "new"}
+            new_md_body = "# New report\n"
+            new_gen = roster.report_generation(new_rec, new_md_body)
+            new_json = json.dumps(new_rec | {"report_generation": new_gen}) + "\n"
+            new_md = f"# New report\n\nReport generation: `{new_gen}`\n"
+
+            def fail_on_md(link_path, target):
+                if Path(link_path).name == "own-results.md":
+                    raise KeyboardInterrupt("interrupted before md symlink")
+                return orig_ensure(link_path, target)
+
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_md):
+                with self.assertRaises(KeyboardInterrupt):
+                    roster.publish_pair(d, "own-results", new_json, new_md, new_gen)
+
+            # JSON was converted to a canonical symlink while MD stayed regular, yet both still read the OLD pair.
+            self.assertTrue((d / "own-results.json").is_symlink())
+            self.assertFalse((d / "own-results.md").is_symlink())
+            rec_r, md_r, gen_r = roster.read_report_pair(d / "own-results.json", d / "own-results.md")
+            self.assertEqual((rec_r["version"], md_r, gen_r), ("old", "# Old report\n", None))
+            rec_c, md_c = checks.read_report_pair(d / "own-results.json", d / "own-results.md", "legacy-pub")
+            self.assertEqual((rec_c["version"], md_c), ("old", "# Old report\n"))
+
+            # Retrying publish_pair finishes migration, switches atomically to the new generation, and prunes legacy-*.
+            roster.publish_pair(d, "own-results", new_json, new_md, new_gen)
+            self.assertTrue((d / "own-results.json").is_symlink())
+            self.assertTrue((d / "own-results.md").is_symlink())
+            rec_r2, md_r2, gen_r2 = roster.read_report_pair(d / "own-results.json", d / "own-results.md")
+            self.assertEqual((rec_r2["version"], gen_r2), ("new", new_gen))
+            self.assertIn("# New report", md_r2)
+            rec_c2, _ = checks.read_report_pair(d / "own-results.json", d / "own-results.md", "legacy-pub")
+            self.assertEqual((rec_c2["version"], rec_c2["report_generation"]), ("new", new_gen))
+            self.assertEqual(len(list((d / ".own-results.generations").iterdir())), 1)
+
+            # Part 2: link_report_pair over legacy regular root files interrupted between JSON and MD symlinks.
+            root = Path(tmp, "legacy-link")
+            jdir = root / "scoring/results/claude-sonnet-5-5"
+            jdir.mkdir(parents=True)
+            roster.publish_pair(jdir, "own-results", new_json, new_md, new_gen)
+            (root / "own-results.json").write_text(json.dumps({"cases": 1, "version": "old"}))
+            (root / "own-results.md").write_text("# Old root\n")
+
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_md):
+                with self.assertRaises(KeyboardInterrupt):
+                    roster.link_report_pair(root, "own-results", "scoring/results/claude-sonnet-5-5/.own-results.current")
+
+            self.assertTrue((root / "own-results.json").is_symlink())
+            self.assertFalse((root / "own-results.md").is_symlink())
+            rec_lr, md_lr, gen_lr = roster.read_report_pair(root / "own-results.json", root / "own-results.md")
+            self.assertEqual((rec_lr["version"], md_lr, gen_lr), ("old", "# Old root\n", None))
+            rec_lc, md_lc = checks.read_report_pair(root / "own-results.json", root / "own-results.md", "legacy-link")
+            self.assertEqual((rec_lc["version"], md_lc), ("old", "# Old root\n"))
+
+            # Interrupt again right after migration finishes, before .current switches to target_current.
+            def fail_on_target_switch(link_path, target):
+                if Path(link_path).name == ".own-results.current" and target.startswith("scoring/"):
+                    raise KeyboardInterrupt("interrupted before switching root current")
+                return orig_ensure(link_path, target)
+
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_target_switch):
+                with self.assertRaises(KeyboardInterrupt):
+                    roster.link_report_pair(root, "own-results", "scoring/results/claude-sonnet-5-5/.own-results.current")
+            self.assertTrue((root / ".own-results.generations").exists())
+            rec_lr_mid, _, gen_lr_mid = roster.read_report_pair(root / "own-results.json", root / "own-results.md")
+            self.assertEqual((rec_lr_mid["version"], gen_lr_mid), ("old", None))
+
+            # Final retry switches to target_current and cleans up root's temporary .own-results.generations.
+            roster.link_report_pair(root, "own-results", "scoring/results/claude-sonnet-5-5/.own-results.current")
+            rec_lr2, _, gen_lr2 = roster.read_report_pair(root / "own-results.json", root / "own-results.md")
+            self.assertEqual((rec_lr2["version"], gen_lr2), ("new", new_gen))
+            self.assertFalse((root / ".own-results.generations").exists())
+
+    def test_checked_export_waits_for_concurrent_export_publication_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp, "run")
+            (run_dir / "scoring/results").mkdir(parents=True)
+            (run_dir / "regular/findings").mkdir(parents=True)
+            head = sha("head 1")
+            manifest = [{"index": 1, "nwo": "octo/cat", "pr_number": 1, "base": sha("base 1"), "head": head}]
+            manifest_text = json.dumps(manifest) + "\n"
+            (run_dir / "manifest.json").write_text(manifest_text)
+            golden_text = json.dumps([{"index": 1, "golden_url": "https://github.com/octo/cat/pull/1"}]) + "\n"
+            (run_dir / "golden.json").write_text(golden_text)
+            tool = export.tool_of("regular", "claude-sonnet-5-5")
+            key = export.key_of(manifest[0])
+            (run_dir / "regular/findings" / f"{key}.json").write_text(json.dumps({"findings": []}))
+            freeze = {
+                "tier": "regular",
+                "reviewer": {"provider": "claude", "model": "claude-sonnet-5-5"},
+                "max_input_tokens": None,
+                "assay_commit": COMMIT,
+                "manifest_sha256": sha(manifest_text),
+                "golden_sha256": sha(golden_text),
+                "benchmark_sha256": {},
+            }
+            (run_dir / "freeze.json").write_text(json.dumps(freeze))
+            old_data = {"https://github.com/octo/cat/pull/1": {
+                "reviews": [{"tool": tool, "review_comments": []}]}}
+            bd_path = run_dir / "scoring/results/benchmark_data.json"
+            bd_path.write_text(json.dumps(old_data))
+            (run_dir / "export.json").write_text(json.dumps(record_of(run_dir, freeze, tool, bd_path)))
+
+            # Hold the exclusive publication lock (as export.py does), write newer benchmark_data.json
+            # and findings BEFORE updating export.json, and confirm checked_export blocks instead of
+            # seeing the mismatched pair and aborting.
+            holder = lock_holder(self, run_dir / roster.REPORTS)
+            (run_dir / "regular/findings" / f"{key}.json").write_text(json.dumps({
+                "findings": [{"file": "src/a.py", "start_line": 3, "message": "New bug."}]
+            }))
+            new_data = {"https://github.com/octo/cat/pull/1": {
+                "reviews": [{"tool": tool, "review_comments": [{"path": "src/a.py", "line": 3, "body": "New bug."}]}]}}
+            bd_path.write_text(json.dumps(new_data))
+
+            result = {}
+
+            def reader():
+                try:
+                    result["value"] = score.checked_export(run_dir, freeze)
+                except BaseException as exc:
+                    result["error"] = exc
+
+            t = threading.Thread(target=reader)
+            t.start()
+            time.sleep(0.15)
+            self.assertTrue(t.is_alive(), "checked_export should block on shared results.lock during export publication")
+            # Finish the simulated export publication by updating export.json, then release the lock.
+            (run_dir / "export.json").write_text(json.dumps(record_of(run_dir, freeze, tool, bd_path)))
+            holder.kill()
+            holder.wait()
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+            self.assertNotIn("error", result)
+            got_data, got_tool, got_exp = result["value"]
+            self.assertEqual(got_tool, tool)
+            self.assertEqual(got_data, new_data)
+            self.assertEqual(got_exp["data_sha256"], sha(bd_path.read_text()))
+
     def test_our_judge_refuses_a_concurrency_of_none_before_it_reads_the_run(self):
         for name in ("--concurrency", "--timeout"):
             with self.subTest(name=name), patch.object(sys, "argv", ["own_judge.py", "no-such-run", name, "0"]), \
@@ -3283,6 +3478,296 @@ class Analysis(unittest.TestCase):
             t.join(timeout=5)
             self.assertFalse(t.is_alive())
             self.assertEqual(len(outcome["snap"]["evaluations"][u1]["t-pa"]["true_positives"]), 1)
+
+    def test_analysis_verifies_live_reviews_manifest_digests_benchmark_categories_and_receipt_providers(self):
+        spec = importlib.util.spec_from_file_location(
+            "checks", Path(__file__).with_name("results") / "analysis" / "checks.py"
+        )
+        checks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checks)
+
+        c1 = "In src/auth.py the token is never checked."
+        c2 = "In src/cache.py the key leaks across users."
+        cases = [(sha("head 1"), [], [c1]), (sha("head 2"), [], [c2])]
+        scorer_src = (
+            "import json\n"
+            "from pathlib import Path\n"
+            "PROFILE_CATEGORIES = {'strict': ['bug', 'security'], 'core': ['bug', 'security'], 'all': ['bug', 'security', 'nitpick']}\n"
+            "def _load_golden_categories(results_dir):\n"
+            "    cats = {}\n"
+            "    for f in (Path(results_dir).parent / 'golden_comments').glob('*.json'):\n"
+            "        for entry in json.loads(f.read_text()):\n"
+            "            for gc in entry.get('comments', []):\n"
+            "                cats[gc['comment']] = gc.get('category', '')\n"
+            "    return cats\n"
+        )
+
+        def make_full_run(root, name, *, reviewer_provider="claude", reviewer_model="claude-sonnet-5-5",
+                          receipt_provider="Claude Code", cat2="bug", with_reviews_sha=True,
+                          with_benchmark_sha=True, with_freeze=True):
+            run_dir = self.recorded(
+                root, name, "regular", cases, named=True, found=(c1,),
+                reviewer={"provider": reviewer_provider, "model": reviewer_model},
+            )
+            (run_dir / "martian/offline/analysis").mkdir(parents=True, exist_ok=True)
+            (run_dir / "martian/offline/analysis/score_profiles.py").write_text(scorer_src)
+            # Set case 2 golden comment category.
+            golden_path = run_dir / "martian/offline/golden_comments/one.json"
+            gdoc = json.loads(golden_path.read_text())
+            gdoc[1]["comments"][0]["category"] = cat2
+            golden_path.write_text(json.dumps(gdoc))
+            # Match findings files and receipt provider/model metadata.
+            manifest = json.loads((run_dir / "manifest.json").read_text())
+            (run_dir / "regular/findings").mkdir(parents=True, exist_ok=True)
+            for idx, case in enumerate(manifest, 1):
+                key = checks.key_of(case)
+                (run_dir / "regular/findings" / f"{key}.json").write_text(json.dumps({
+                    "findings": [{"file": "src/a.py", "start_line": 1, "message": f"Finding {idx}."}]
+                }))
+                rpath = run_dir / "regular/receipts" / f"{key}.json"
+                rec = json.loads(rpath.read_text())
+                rec["benchmark"]["provider"] = receipt_provider
+                rec["benchmark"]["model"] = reviewer_model
+                rpath.write_text(json.dumps(rec))
+            # Write matching own-results.json/md for compare.py.
+            tool = f"t-{name}"
+            strict_fn = 1 if cat2 in ("bug", "security") else 0
+            own_rec = {
+                "tool": tool, "judge": {"provider": "claude", "model": "judge"},
+                "cases": 2, "unjudged": 0,
+                "profiles": {
+                    "strict": {"tp": 1, "fp": 0, "fn": strict_fn},
+                    "core": {"tp": 1, "fp": 0, "fn": strict_fn},
+                    "all": {"tp": 1, "fp": 0, "fn": 1},
+                },
+            }
+            (run_dir / "scoring/results/judge/own-results.json").write_text(json.dumps(own_rec))
+            (run_dir / "scoring/results/judge/own-results.md").write_text("# Report\n")
+            manifest_sha = hashlib.sha256((run_dir / "manifest.json").read_bytes()).hexdigest()
+            bm_sha = {
+                "offline/golden_comments": checks._path_digest(run_dir / "martian/offline/golden_comments"),
+                "offline/analysis/score_profiles.py": checks._path_digest(run_dir / "martian/offline/analysis/score_profiles.py"),
+            }
+            if with_freeze:
+                freeze = {
+                    "manifest_sha256": manifest_sha,
+                    "reviewer": {"provider": reviewer_provider, "model": reviewer_model},
+                }
+                if with_benchmark_sha:
+                    freeze["benchmark_sha256"] = bm_sha
+                (run_dir / "freeze.json").write_text(json.dumps(freeze))
+            exp = json.loads((run_dir / "export.json").read_text())
+            for case in manifest:
+                exp["cases_by_key"][checks.key_of(case)]["comments"] = 1
+            exp["without_review"] = []
+            exp["manifest_sha256"] = manifest_sha
+            if with_benchmark_sha:
+                exp["benchmark_sha256"] = bm_sha
+            if with_reviews_sha:
+                exp["reviews_sha256"] = checks.reviews_digest_of(run_dir, "regular", manifest)
+            (run_dir / "export.json").write_text(json.dumps(exp))
+            return run_dir, manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            _, m_a = make_full_run(root, "a", reviewer_provider="claude", reviewer_model="claude-sonnet-5-5", receipt_provider="Claude Code")
+            run_b, m_b = make_full_run(root, "b", reviewer_provider="claude", reviewer_model="opus", receipt_provider="Claude Code")
+            make_full_run(root, "c", reviewer_provider="codex", reviewer_model="gpt-6.2-sol", receipt_provider="Codex CLI")
+            k1 = checks.key_of(m_b[0])
+
+            # Baseline: all 5 analysis scripts pass when everything is consistent.
+            for script, args in (
+                ("compare.py", ("A=a", "B=b")),
+                ("limits.py", ("Cfg=a,b,c",)),
+                ("paired.py", ("A=a", "B=b")),
+                ("bootstrap.py", ("A=a", "B=b")),
+                ("integrity.py", (str(run_b),)),
+            ):
+                res = self.command(script, root, *args)
+                self.assertEqual(res.returncode, 0, f"{script} baseline failed: {res.stderr}")
+
+            # 1a. Stale export with reviews_sha256: live findings modified after export -> all 5 scripts refuse.
+            f1_path = run_b / "regular/findings" / f"{k1}.json"
+            orig_f1 = f1_path.read_text()
+            f1_path.write_text(json.dumps({"findings": [{"file": "src/a.py", "start_line": 1, "message": "Edited after export."}]}))
+            for script, args in (
+                ("compare.py", ("A=a", "B=b")),
+                ("limits.py", ("Cfg=a,b,c",)),
+                ("paired.py", ("A=a", "B=b")),
+                ("bootstrap.py", ("A=a", "B=b")),
+                ("integrity.py", (str(run_b),)),
+            ):
+                res = self.command(script, root, *args)
+                self.assertEqual(res.returncode, 1, f"{script} accepted stale findings")
+                self.assertIn("reviews changed since export.json", res.stderr)
+            f1_path.write_text(orig_f1)
+
+            # 1b. Legacy export (no reviews_sha256): case marked missing/None in export now has findings -> refused.
+            exp_path = run_b / "export.json"
+            orig_exp = exp_path.read_text()
+            leg_exp = json.loads(orig_exp)
+            leg_exp.pop("reviews_sha256", None)
+            leg_exp["without_review"] = [k1]
+            leg_exp["cases_by_key"][k1]["state"] = None
+            exp_path.write_text(json.dumps(leg_exp))
+            for script, args in (("compare.py", ("A=a", "B=b")), ("integrity.py", (str(run_b),))):
+                res = self.command(script, root, *args)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("was reviewed after export.json", res.stderr)
+            # Legacy export comment body drift (same count, different message) -> refused.
+            leg_exp["without_review"] = []
+            leg_exp["cases_by_key"][k1]["state"] = "reviewed"
+            exp_path.write_text(json.dumps(leg_exp))
+            f1_path.write_text(json.dumps({"findings": [{"file": "src/a.py", "start_line": 1, "message": "Drifted body."}]}))
+            res = self.command("compare.py", root, "A=a", "B=b")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("do not match benchmark_data.json", res.stderr)
+            # Legacy export comment count drift (cases_by_key disagrees with live findings) -> refused.
+            f1_path.write_text(orig_f1)
+            leg_exp["cases_by_key"][k1]["comments"] = 2
+            exp_path.write_text(json.dumps(leg_exp))
+            res = self.command("compare.py", root, "A=a", "B=b")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("findings for", res.stderr)
+            leg_exp["cases_by_key"][k1]["comments"] = 1
+            exp_path.write_text(json.dumps(leg_exp))
+            # Legacy export missing findings file -> refused (both via cases_by_key and via bd fallback).
+            f1_path.unlink()
+            res = self.command("compare.py", root, "A=a", "B=b")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("findings file for exported case", res.stderr)
+            with self.assertRaises(SystemExit) as stopped:
+                checks.verify_export_reviews(run_b, "b", leg_exp, m_b, bd=None)
+            self.assertIn("findings file for exported case", str(stopped.exception))
+            bd_b = json.loads((run_b / "scoring/results/benchmark_data.json").read_text())
+            no_cbk = {k: v for k, v in leg_exp.items() if k != "cases_by_key"}
+            with self.assertRaises(SystemExit) as stopped:
+                checks.verify_export_reviews(run_b, "b", no_cbk, m_b, bd=bd_b)
+            self.assertIn("findings file for exported case", str(stopped.exception))
+            f1_path.write_text(orig_f1)
+            exp_path.write_text(orig_exp)
+
+            # 2a. Benchmark category edited on disk after freeze -> refused against frozen benchmark_sha256.
+            g_path = run_b / "martian/offline/golden_comments/one.json"
+            orig_g = g_path.read_text()
+            g_edit = json.loads(orig_g)
+            g_edit[1]["comments"][0]["category"] = "nitpick"
+            g_path.write_text(json.dumps(g_edit))
+            for script, args in (
+                ("compare.py", ("A=a", "B=b")),
+                ("limits.py", ("Cfg=a,b,c",)),
+                ("paired.py", ("A=a", "B=b")),
+                ("bootstrap.py", ("A=a", "B=b")),
+            ):
+                res = self.command(script, root, *args)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("does not match the frozen benchmark_sha256", res.stderr)
+            g_path.write_text(orig_g)
+
+            # 2b. Separately-frozen run with different category:
+            # - bug vs nitpick changes strict denominator in compare.py -> refused via frozen benchmark_sha256.
+            make_full_run(root, "b_nit", reviewer_provider="claude", reviewer_model="opus",
+                          receipt_provider="Claude Code", cat2="nitpick")
+            res = self.command("compare.py", root, "A=a", "B=b_nit")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("different frozen benchmark_sha256", res.stderr)
+            # - bug vs security keeps strict set identical, yet all 4 scripts still refuse via verify_matching_benchmark.
+            make_full_run(root, "b_sec", reviewer_provider="claude", reviewer_model="opus",
+                          receipt_provider="Claude Code", cat2="security")
+            for script, args in (
+                ("compare.py", ("A=a", "B=b_sec")),
+                ("limits.py", ("Cfg=a,b_sec,c",)),
+                ("paired.py", ("A=a", "B=b_sec")),
+                ("bootstrap.py", ("A=a", "B=b_sec")),
+            ):
+                res = self.command(script, root, *args)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("different frozen benchmark_sha256", res.stderr)
+
+            # 2c. Legacy runs with no benchmark_sha256 anywhere, differing golden categories -> refused.
+            make_full_run(root, "leg_a", reviewer_provider="claude", reviewer_model="claude-sonnet-5-5",
+                          receipt_provider="Claude Code", cat2="bug", with_benchmark_sha=False, with_freeze=False)
+            make_full_run(root, "leg_b", reviewer_provider="claude", reviewer_model="opus",
+                          receipt_provider="Claude Code", cat2="security", with_benchmark_sha=False, with_freeze=False)
+            make_full_run(root, "leg_c", reviewer_provider="codex", reviewer_model="gpt-6.2-sol",
+                          receipt_provider="Codex CLI", cat2="bug", with_benchmark_sha=False, with_freeze=False)
+            for script, args in (
+                ("compare.py", ("A=leg_a", "B=leg_b")),
+                ("limits.py", ("Cfg=leg_a,leg_b,leg_c",)),
+                ("paired.py", ("A=leg_a", "B=leg_b")),
+                ("bootstrap.py", ("A=leg_a", "B=leg_b")),
+            ):
+                res = self.command(script, root, *args)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("different golden comments or categories", res.stderr)
+
+            # Legacy runs with matching golden_comments but different score_profiles.py -> refused.
+            make_full_run(root, "leg_sp", reviewer_provider="claude", reviewer_model="opus",
+                          receipt_provider="Claude Code", cat2="bug", with_benchmark_sha=False, with_freeze=False)
+            sp_path = root / "leg_sp/martian/offline/analysis/score_profiles.py"
+            sp_path.write_text(sp_path.read_text() + "\n# modified profile\n")
+            res = self.command("compare.py", root, "A=leg_a", "B=leg_sp")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("different score_profiles.py", res.stderr)
+
+            # 5. Tampered manifest.json base SHA -> refused by roster_of and all 5 analysis scripts.
+            m_path = run_b / "manifest.json"
+            orig_m = m_path.read_text()
+            tampered = json.loads(orig_m)
+            tampered[0]["base"] = sha("tampered base")
+            m_path.write_text(json.dumps(tampered))
+            with self.assertRaises(SystemExit) as stopped:
+                checks.roster_of(run_b, "b")
+            self.assertIn("manifest.json does not match freeze.json's manifest_sha256", str(stopped.exception))
+            for script, args in (
+                ("compare.py", ("A=a", "B=b")),
+                ("limits.py", ("Cfg=a,b,c",)),
+                ("paired.py", ("A=a", "B=b")),
+                ("bootstrap.py", ("A=a", "B=b")),
+                ("integrity.py", (str(run_b),)),
+            ):
+                res = self.command(script, root, *args)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("manifest.json does not match freeze.json's manifest_sha256", res.stderr)
+            m_path.write_text(orig_m)
+            # Also verify export.json's manifest_sha256 mismatch is refused even without freeze.json.
+            leg_exp_m = json.loads((root / "leg_a/export.json").read_text())
+            orig_leg_exp_m = (root / "leg_a/export.json").read_text()
+            leg_exp_m["manifest_sha256"] = sha("other manifest")
+            (root / "leg_a/export.json").write_text(json.dumps(leg_exp_m))
+            with self.assertRaises(SystemExit) as stopped:
+                checks.roster_of(root / "leg_a", "leg_a")
+            self.assertIn("manifest.json does not match export.json's manifest_sha256", str(stopped.exception))
+            (root / "leg_a/export.json").write_text(orig_leg_exp_m)
+
+            # Export stripping manifest_sha256 while freeze.json records one -> refused.
+            stripped_exp = json.loads(orig_exp)
+            stripped_exp.pop("manifest_sha256", None)
+            exp_path.write_text(json.dumps(stripped_exp))
+            with self.assertRaises(SystemExit) as stopped:
+                checks.roster_of(run_b, "b")
+            self.assertIn("export.json's manifest_sha256 does not match freeze.json's", str(stopped.exception))
+            exp_path.write_text(orig_exp)
+
+            # 7. Receipt provider mismatch (same model, different provider "Codex CLI" under claude freeze) -> refused.
+            saved_recs = {}
+            for case in m_b:
+                rp = run_b / "regular/receipts" / f"{checks.key_of(case)}.json"
+                saved_recs[rp] = rp.read_text()
+                rec_mod = json.loads(saved_recs[rp])
+                rec_mod["benchmark"]["provider"] = "Codex CLI"
+                rp.write_text(json.dumps(rec_mod))
+            bad_rec = json.loads((run_b / "regular/receipts" / f"{k1}.json").read_text())
+            with self.assertRaises(SystemExit) as stopped:
+                checks.reviewer_of(run_b, "b", {k1: bad_rec})
+            self.assertIn("receipts record reviewer provider", str(stopped.exception))
+            res = self.command("limits.py", root, "Cfg=a,b,c")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("receipts record reviewer provider", res.stderr)
+            for rp, content in saved_recs.items():
+                rp.write_text(content)
+            self.assertEqual(len(m_a), 2)
 
     def test_an_integrity_report_reads_the_receipts_of_the_export_s_tier_and_an_empty_sample(self):
         with tempfile.TemporaryDirectory() as tmp:

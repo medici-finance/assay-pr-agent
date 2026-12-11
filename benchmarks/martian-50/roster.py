@@ -235,6 +235,7 @@ def check_freeze(run, martian):
 
 
 REPORTS = "results.lock"
+FREEZE_LOCK = "freeze.lock"
 REPORT_GEN_RE = re.compile(r"^Report generation: `([0-9a-f]{64})`$", re.M)
 
 
@@ -281,6 +282,21 @@ def shared_publishing(run):
         yield
 
 
+@contextlib.contextmanager
+def freezing(run):
+    """Hold the run's freeze lock exclusively (non-blocking) so two concurrent `roster.py`
+    invocations against the same prepared directory cannot both pass the existence check and
+    overwrite one another."""
+    with (Path(run) / FREEZE_LOCK).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(
+                f"another command is already freezing {run}; wait for it to end or prepare another run directory."
+            ) from None
+        yield
+
+
 def publish(path, text):
     """Write a file whole, as a process-private temporary file renamed over the last: a reader gets
     the one that stood or this one, never a file half written, and a failed write leaves no temp file."""
@@ -316,12 +332,56 @@ def _ensure_symlink(path, target):
         raise
 
 
+def _is_canonical_pair(directory, stem):
+    json_path, md_path = directory / f"{stem}.json", directory / f"{stem}.md"
+    return (json_path.is_symlink() and os.readlink(json_path) == f".{stem}.current/{stem}.json"
+            and md_path.is_symlink() and os.readlink(md_path) == f".{stem}.current/{stem}.md")
+
+
+def _migrate_legacy_pair(directory, stem):
+    """Convert existing non-canonical legacy report files into canonical symlinks pointing through
+    `.<stem>.current` WITHOUT exposing any newer generation before both symlinks are in place.
+
+    Any existing `<stem>.json` / `<stem>.md` bytes are snapshotted into a temporary migration
+    generation first, `.<stem>.current` is pointed at that snapshot, and only then are the public
+    paths converted to symlinks. If interrupted between converting JSON and converting Markdown,
+    both public paths still resolve to the exact same old legacy generation."""
+    directory = Path(directory)
+    if _is_canonical_pair(directory, stem):
+        return False
+    json_path, md_path = directory / f"{stem}.json", directory / f"{stem}.md"
+    json_exists = json_path.exists()
+    md_exists = md_path.exists()
+    if not (json_exists or md_exists):
+        return False
+    gens = directory / f".{stem}.generations"
+    gens.mkdir(parents=True, exist_ok=True)
+    legacy_stage = Path(tempfile.mkdtemp(prefix="legacy-", dir=gens))
+    switched = False
+    try:
+        if json_exists:
+            (legacy_stage / f"{stem}.json").write_bytes(json_path.read_bytes())
+        if md_exists:
+            (legacy_stage / f"{stem}.md").write_bytes(md_path.read_bytes())
+        _ensure_symlink(directory / f".{stem}.current", f".{stem}.generations/{legacy_stage.name}")
+        switched = True
+        _ensure_symlink(json_path, f".{stem}.current/{stem}.json")
+        _ensure_symlink(md_path, f".{stem}.current/{stem}.md")
+    except BaseException:
+        if not switched:
+            shutil.rmtree(legacy_stage, ignore_errors=True)
+        raise
+    return True
+
+
 def publish_pair(directory, stem, json_text, md_text, generation):
     """Publish a JSON + Markdown report pair atomically through a single generation symlink switch.
-    Both files are staged in a fresh directory under `.<stem>.generations/`, then `.<stem>.current`
-    is switched with one atomic `os.replace`. Once `<stem>.json` and `<stem>.md` point through
-    `.<stem>.current`, every update switches both files simultaneously in that single rename."""
+    Legacy regular files are first migrated in place to canonical symlinks pointing at a snapshot of
+    the old pair, so an interruption between converting JSON and Markdown never mixes generations.
+    Then the new pair is staged under `.<stem>.generations/` and `.<stem>.current` is flipped in one
+    atomic `os.replace`, switching both files simultaneously."""
     directory = Path(directory)
+    _migrate_legacy_pair(directory, stem)
     gens = directory / f".{stem}.generations"
     gens.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f"{generation[:16]}-", dir=gens))
@@ -351,11 +411,17 @@ def publish_pair(directory, stem, json_text, md_text, generation):
 
 def link_report_pair(directory, stem, target_current):
     """Point `directory`'s `<stem>.{json,md}` symlinks through `.<stem>.current` -> `target_current`,
-    so updates to `target_current` switch the linked pair atomically too."""
+    so updates to `target_current` switch the linked pair atomically too. Legacy regular files are
+    migrated to canonical symlinks pointing at a snapshot of the old pair before switching
+    `.<stem>.current` to `target_current`."""
     directory = Path(directory)
+    _migrate_legacy_pair(directory, stem)
     _ensure_symlink(directory / f".{stem}.current", target_current)
     _ensure_symlink(directory / f"{stem}.json", f".{stem}.current/{stem}.json")
     _ensure_symlink(directory / f"{stem}.md", f".{stem}.current/{stem}.md")
+    gens = directory / f".{stem}.generations"
+    if gens.exists() and not str(target_current).startswith(f".{stem}.generations/"):
+        shutil.rmtree(gens, ignore_errors=True)
 
 
 def read_report_pair(json_path, md_path, *, retries=5):
@@ -434,12 +500,7 @@ def verify_report_pair(json_path, md_path, record=None, *, retries=5):
     return json_gen
 
 
-def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges=None):
-    # A run that holds a freeze, or a review made under one, is not frozen again, and nothing is read
-    # for it: another judge or roster named now would be fixed after the reviews that were made under
-    # the freeze that stood, and its scores would be reported as one fixed before them. Another run
-    # directory is prepared instead, which makes no model call.
-    run = Path(run)
+def _check_unfrozen(run):
     if (run / "freeze.json").exists():
         raise SystemExit(f"{run} holds a freeze already, and its roster is not frozen again in place: a judge or a roster named now "
                          "would be fixed after the reviews made under the freeze that stands. Prepare another run directory and "
@@ -449,6 +510,21 @@ def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges
         raise SystemExit(f"{run} holds reviews on the {', '.join(reviewed)} tier and no freeze: its roster is not frozen here, "
                          "under reviews that were made under a freeze that stood. Prepare another run directory and freeze the "
                          "roster there.")
+
+
+def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges=None):
+    # A run that holds a freeze, or a review made under one, is not frozen again, and nothing is read
+    # for it: another judge or roster named now would be fixed after the reviews that were made under
+    # the freeze that stood, and its scores would be reported as one fixed before them. Another run
+    # directory is prepared instead, which makes no model call.
+    run = Path(run)
+    _check_unfrozen(run)
+    with freezing(run):
+        return _build_locked(run, martian, rosters, tier, judges, max_input_tokens=max_input_tokens, own_judges=own_judges)
+
+
+def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges=None):
+    _check_unfrozen(run)
     own_judges = list(OWN_JUDGES) if own_judges is None else list(own_judges)
     endpoint_folders = dict(zip(judge_names(judges), judges))
     cross = [(endpoint_folders[name], model) for name, model in zip(judge_names(own_judges), own_judges)
@@ -526,6 +602,7 @@ def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges
     # The review side learns nothing of the golden side beyond the case's revisions and description.
     golden_side = [{"index": case["index"]} | {name: case.pop(name) for name in ("golden_url", "source_file", "az_comment")}
                    for case in cases]
+    _check_unfrozen(run)
     manifest, golden_rows = json.dumps(cases, indent=1) + "\n", json.dumps(golden_side, indent=1) + "\n"
     publish(run / "manifest.json", manifest)
     overlap_rows = json.dumps({

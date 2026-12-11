@@ -16,7 +16,7 @@ from pathlib import Path
 import sys
 
 from by_pr import by_pull_request
-from checks import (load_verified_judgments, named_paths, parse_labeled_args, roster_of, same_path, validate_judge_name, verify_matching_provenance)
+from checks import (load_verified_judgments, named_paths, parse_labeled_args, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 RUNS = parse_labeled_args(
@@ -55,12 +55,13 @@ def categories(folder):
     return lookup
 
 
-def judged(folder, roster):
-    """A run's judgments under the strict profile after validating provenance and full roster
-    coverage against its current export under shared judge and publication locks."""
+def judged(folder):
+    """A run's judgments under the strict profile after validating manifest, live reviews, frozen
+    benchmark digests, provenance and full roster coverage under shared judge and publication locks."""
     run = BASE / folder
-    snap = load_verified_judgments(run, folder, JUDGE, roster, require_claude=False)
+    snap = load_verified_judgments(run, folder, JUDGE, require_claude=False)
     export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
+    revisions, benchmark = snap["revisions"], snap["benchmark"]
     tool = export["tool"]
     cats = categories(folder)
     strict = lambda item: cats.get(item["golden_comment"], item.get("category")) in STRICT
@@ -74,12 +75,12 @@ def judged(folder, roster):
         pull_requests.add(url)
         hit |= {(url, t["golden_comment"]) for t in row["true_positives"] if strict(t)}
         missed |= {(url, f["golden_comment"]) for f in row["false_negatives"] if strict(f)}
-    return pull_requests, hit, missed, provenance
+    return pull_requests, hit, missed, provenance, revisions, benchmark
 
 
 def counted(runs, name):
     """How many of each kind a run judged, as its refusal names them."""
-    pull_requests, hit, missed, _ = runs[name]
+    pull_requests, hit, missed, _, _, _ = runs[name]
     comments = len(hit | missed)
     return (f"judged {len(pull_requests)} pull request{'s' if len(pull_requests) != 1 else ''} and {comments} strict golden "
             f"comment{'s' if comments != 1 else ''}")
@@ -92,18 +93,19 @@ for label in labels[1:]:
     if set(rec[label]) != set(base):
         sys.exit(f"{label} holds receipts for other cases than {labels[0]}: {len(set(rec[label]) ^ set(base))} keys differ. "
                  "Nothing is compared.")
-rosters = {label: roster_of(BASE / folder, folder) for label, folder in RUNS}
+judgments = {label: judged(folder) for label, folder in RUNS}
 for label in labels[1:]:
-    if rosters[label] != rosters[labels[0]]:
+    if judgments[label][4] != judgments[labels[0]][4]:
         sys.exit(f"{label} froze different base or head revisions than {labels[0]}; only runs on the same frozen "
                  "revisions can be compared.")
-judgments = {label: judged(folder, rosters[label]) for label, folder in RUNS}
 verify_matching_provenance([(label, judgments[label][3]) for label in labels])
 for label in labels[1:]:
-    pull_requests, hit, missed, _ = judgments[label]
+    pull_requests, hit, missed, _, _, _ = judgments[label]
     if pull_requests != judgments[labels[0]][0] or hit | missed != judgments[labels[0]][1] | judgments[labels[0]][2]:
         sys.exit(f"{label}: its judge {counted(judgments, label)} where {labels[0]}'s {counted(judgments, labels[0])}. A hit in a "
                  "pull request one run never judged would count as the other's alone. Nothing is compared.")
+verify_matching_benchmark([(label, judgments[label][5]) for label in labels])
+for label in labels[1:]:
     same_degraded = sum(rec[label][k].get("degraded") == base[k].get("degraded") for k in base)
     same_tokens = sum(rec[label][k].get("full_input_tokens") == base[k].get("full_input_tokens") for k in base)
     same_head = sum(rec[label][k].get("head") == base[k].get("head") for k in base)

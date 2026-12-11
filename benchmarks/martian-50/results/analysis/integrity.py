@@ -14,15 +14,19 @@ import pathlib
 import statistics
 import sys
 
-from checks import RESULTS_LOCK, shared_lock
+from checks import RESULTS_LOCK, _parse_verified_manifest, shared_lock, verify_export_reviews
 
 run = pathlib.Path(sys.argv[1])
 with shared_lock(run / RESULTS_LOCK):
     export = json.loads((run / "export.json").read_text())
     bd_bytes = (run / "scoring/results/benchmark_data.json").read_bytes()
-if export.get("data_sha256") and hashlib.sha256(bd_bytes).hexdigest() != export["data_sha256"]:
-    sys.exit(f"{run}: scoring/results/benchmark_data.json does not match export.json's data_sha256; run export.py again")
-data = json.loads(bd_bytes)
+    if export.get("data_sha256") and hashlib.sha256(bd_bytes).hexdigest() != export["data_sha256"]:
+        sys.exit(f"{run}: scoring/results/benchmark_data.json does not match export.json's data_sha256; run export.py again")
+    data = json.loads(bd_bytes)
+    if (run / "manifest.json").exists():
+        freeze = json.loads((run / "freeze.json").read_text()) if (run / "freeze.json").exists() else None
+        manifest_cases, _ = _parse_verified_manifest(run, str(run), export=export, freeze=freeze)
+        verify_export_reviews(run, str(run), export, manifest_cases, bd=data)
 tier = export.get("tier") or os.environ.get("MARTIAN_TIER", "regular")
 recs = [json.loads(p.read_text()) for p in sorted((run / tier / "receipts").glob("*.json"))]
 if not recs:

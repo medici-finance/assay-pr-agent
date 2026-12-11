@@ -79,7 +79,8 @@ Those 37 cases hold 112 of the 139 strict golden comments, and recall on them is
 Opus) against 48.1% on the 13 cases shown whole. Sol reads 25.2% strict recall over all 50.
 
 **Precision separates the two Claude models more than recall does.** Sonnet and Opus each find 46
-strict true positives and miss the same 93 golden comments; Opus writes 54 false positives to
+strict true positives and miss 93 (sharing 35 hits and 82 misses, with 11 strict comments found
+by each that the other misses); Opus writes 54 false positives to
 Sonnet's 81, so its strict F1 is 3.9 points higher. A cluster bootstrap over the 50 pull requests
 (10,000 resamples) puts Opus ahead of Sonnet by 3.9 points with an interval of [-2.9, +11.8], which
 includes zero, and Opus ahead of Sol by 9.7 points with [+3.2, +15.9], which does not.

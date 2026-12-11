@@ -16,6 +16,12 @@ FILE_PATH_RE = re.compile(
 )
 SCORING_LOCK = "scoring.lock"
 RESULTS_LOCK = "results.lock"
+PROVIDER_ALIASES = {
+    "claude": "claude",
+    "claude code": "claude",
+    "codex": "codex",
+    "codex cli": "codex",
+}
 
 
 @contextlib.contextmanager
@@ -80,17 +86,169 @@ def validate_judge_name(judge):
     return judge
 
 
-def roster_of(run, folder):
-    """Each case's frozen `(base, head)` revisions by pull request URL, from `manifest.json`."""
+def key_of(case):
+    return f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
+
+
+def _path_digest(path):
+    """SHA-256 of a file, or of a directory's files in sorted relative-path order (matching roster.digest)."""
+    path = Path(path)
+    if not path.is_dir():
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    files = sorted(item for item in path.rglob("*") if item.is_file())
+    return hashlib.sha256("\n".join(f"{item.relative_to(path)} {_path_digest(item)}" for item in files).encode()).hexdigest()
+
+
+def reviews_digest_of(run, tier, manifest_cases):
+    """Live SHA-256 over each manifest case's findings file on `tier` (matching export.reviews_digest)."""
+    run = Path(run)
+    rows = []
+    for case in manifest_cases:
+        key = key_of(case)
+        path = run / tier / "findings" / (key + ".json")
+        rows.append(f"{key} {hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else 'none'}")
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()
+
+
+def _parse_verified_manifest(run, folder, *, export=None, freeze=None):
+    """Read `manifest.json` bytes once, verify against `freeze.json` and `export.json` `manifest_sha256`
+    digests whenever present, and return `(cases, roster)` parsed from those exact verified bytes."""
+    run = Path(run)
+    manifest_bytes = (run / "manifest.json").read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    if freeze is None and (run / "freeze.json").exists():
+        freeze = json.loads((run / "freeze.json").read_text())
+    if isinstance(freeze, dict):
+        if freeze.get("manifest_sha256") != manifest_sha:
+            raise SystemExit(f"{folder}: manifest.json does not match freeze.json's manifest_sha256")
+    if isinstance(export, dict):
+        exp_msha = export.get("manifest_sha256")
+        if exp_msha is not None and exp_msha != manifest_sha:
+            raise SystemExit(f"{folder}: manifest.json does not match export.json's manifest_sha256; run export.py again")
+        if isinstance(freeze, dict) and freeze.get("manifest_sha256") is not None and exp_msha != freeze.get("manifest_sha256"):
+            raise SystemExit(f"{folder}: export.json's manifest_sha256 does not match freeze.json's; run export.py again")
+    cases = json.loads(manifest_bytes)
     roster = {}
-    for case in json.loads((Path(run) / "manifest.json").read_text()):
+    for case in cases:
         url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
         if not case.get("base") or not case.get("head"):
             raise SystemExit(f"{folder}: manifest.json records no base or head revision for {url}")
         roster[url] = (case["base"], case["head"])
     if not roster:
         raise SystemExit(f"{folder}: manifest.json holds no cases")
-    return roster
+    return cases, roster
+
+
+def roster_of(run, folder):
+    """Each case's verified frozen `(base, head)` revisions by pull request URL, from `manifest.json`
+    checked against `freeze.json` and `export.json` digests under shared `results.lock`."""
+    run = Path(run)
+    with shared_lock(run / RESULTS_LOCK):
+        export = json.loads((run / "export.json").read_text()) if (run / "export.json").exists() else None
+        freeze = json.loads((run / "freeze.json").read_text()) if (run / "freeze.json").exists() else None
+        _, roster = _parse_verified_manifest(run, folder, export=export, freeze=freeze)
+        return roster
+
+
+def verify_export_reviews(run, folder, export, manifest_cases, bd=None):
+    """Recheck `export.json` against the run's live findings on disk so an export made before a run
+    was resumed (e.g. a partial export later completed with a newly published review) is refused."""
+    run = Path(run)
+    tier = export.get("tier") or os.environ.get("MARTIAN_TIER", "regular")
+    recorded_sha = export.get("reviews_sha256")
+    if recorded_sha is not None:
+        current_sha = reviews_digest_of(run, tier, manifest_cases)
+        if current_sha != recorded_sha:
+            raise SystemExit(f"{folder}: the run's reviews changed since export.json was written; "
+                             "run export.py and judge the current export before analysing")
+        return
+    # Legacy exports written before `reviews_sha256` existed: when findings/ is present, confirm no
+    # previously missing case was reviewed after export and no exported case's findings diverged.
+    findings_dir = run / tier / "findings"
+    if not findings_dir.is_dir():
+        return
+    cases_by_key = export.get("cases_by_key") if isinstance(export.get("cases_by_key"), dict) else {}
+    without = set(export.get("without_review") or ())
+    tool = export.get("tool")
+    for case in manifest_cases:
+        key = key_of(case)
+        fpath = findings_dir / (key + ".json")
+        row = cases_by_key.get(key)
+        was_missing = key in without or (isinstance(row, dict) and row.get("state") is None)
+        if was_missing:
+            if fpath.exists():
+                raise SystemExit(f"{folder}: {key} was reviewed after export.json was written; "
+                                 "run export.py and judge the current export before analysing")
+            continue
+        if not fpath.exists():
+            if isinstance(row, dict):
+                raise SystemExit(f"{folder}: findings file for exported case {key} is missing; "
+                                 "run export.py again before analysing")
+            if isinstance(bd, dict) and tool is not None:
+                entry = bd.get(f"https://github.com/{case['nwo']}/pull/{case['pr_number']}")
+                if entry is not None and any(rev.get("review_comments") for rev in entry.get("reviews", []) if rev.get("tool") == tool):
+                    raise SystemExit(f"{folder}: findings file for exported case {key} is missing; "
+                                     "run export.py again before analysing")
+            continue
+        fdoc = json.loads(fpath.read_text())
+        live_comments = [{"path": f.get("file"), "line": f.get("start_line"), "body": f.get("message")}
+                         for f in (fdoc.get("findings") or [])]
+        if isinstance(row, dict) and row.get("comments") is not None and len(live_comments) != row.get("comments"):
+            raise SystemExit(f"{folder}: findings for {key} changed since export.json was written; "
+                             "run export.py and judge the current export before analysing")
+        if isinstance(bd, dict) and tool is not None:
+            url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
+            entry = bd.get(url)
+            if entry is not None:
+                exported_comments = [cm for rev in entry.get("reviews", []) if rev.get("tool") == tool
+                                     for cm in rev.get("review_comments", [])]
+                if live_comments != exported_comments:
+                    raise SystemExit(f"{folder}: findings for {key} do not match benchmark_data.json; "
+                                     "run export.py and judge the current export before analysing")
+
+
+def verify_benchmark_digests(run, folder, export, freeze=None):
+    """Verify the run's benchmark checkout against its frozen/exported `benchmark_sha256` digests and
+    return a benchmark fingerprint (`benchmark_sha256`, `golden_comments_sha256`, `score_profiles_sha256`)
+    for cross-run category and benchmark drift verification."""
+    run = Path(run)
+    freeze_bm = freeze.get("benchmark_sha256") if isinstance(freeze, dict) else None
+    export_bm = export.get("benchmark_sha256") if isinstance(export, dict) else None
+    if freeze_bm is not None and export_bm is not None and freeze_bm != export_bm:
+        raise SystemExit(f"{folder}: export.json's benchmark_sha256 does not match freeze.json's; run export.py again")
+    bm = freeze_bm if freeze_bm is not None else export_bm
+    if isinstance(bm, dict):
+        for rel, expected in bm.items():
+            target = run / "martian" / rel
+            actual = _path_digest(target) if target.exists() else None
+            if actual != expected:
+                raise SystemExit(f"{folder}: martian/{rel} does not match the frozen benchmark_sha256; "
+                                 "restore the pinned benchmark checkout before analysing")
+    golden_dir = run / "martian/offline/golden_comments"
+    profiles_file = run / "martian/offline/analysis/score_profiles.py"
+    return {
+        "benchmark_sha256": bm,
+        "golden_comments_sha256": _path_digest(golden_dir) if golden_dir.is_dir() else None,
+        "score_profiles_sha256": _path_digest(profiles_file) if profiles_file.is_file() else None,
+    }
+
+
+def verify_matching_benchmark(entries):
+    """Refuse comparisons across runs whose frozen benchmark digests, golden comment categories, or
+    profile definitions differ. `entries` is a sequence of `(label, benchmark_fingerprint)` pairs."""
+    if not entries:
+        return
+    base_label, base = entries[0]
+    for label, fp in entries[1:]:
+        if fp["benchmark_sha256"] != base["benchmark_sha256"]:
+            raise SystemExit(f"{label} uses a different frozen benchmark_sha256 than {base_label}; "
+                             "only runs on the same frozen benchmark can be compared")
+        if fp["golden_comments_sha256"] != base["golden_comments_sha256"]:
+            raise SystemExit(f"{label} uses different golden comments or categories than {base_label}; "
+                             "only runs on the same frozen benchmark can be compared")
+        if fp["score_profiles_sha256"] != base["score_profiles_sha256"]:
+            raise SystemExit(f"{label} uses a different score_profiles.py than {base_label}; "
+                             "only runs on the same frozen benchmark can be compared")
 
 
 def candidates_of(data, tool):
@@ -258,7 +416,7 @@ def verify_matching_provenance(entries):
                              "cannot be pooled in one comparison")
 
 
-def verify_judgments(run, folder, judge, export, evaluations, roster, *, require_claude=False):
+def verify_judgments(run, folder, judge, export, evaluations, roster, *, require_claude=False, manifest_cases=None, freeze=None):
     """Verify judgment provenance and full non-skipped roster coverage against the current export:
     - `benchmark_data.json` matches `export.json`'s `data_sha256` and covers `roster`
     - judge provider/endpoint provenance matches `judge` (and Claude Code when `require_claude=True`)
@@ -278,6 +436,12 @@ def verify_judgments(run, folder, judge, export, evaluations, roster, *, require
     if set(bd) != set(roster):
         raise SystemExit(f"{folder}: benchmark_data.json covers {len(bd)} cases where manifest.json froze {len(roster)}; "
                          "run export.py again")
+    if manifest_cases is None:
+        manifest_cases, verified_roster = _parse_verified_manifest(run, folder, export=export, freeze=freeze)
+        if verified_roster != roster:
+            raise SystemExit(f"{folder}: manifest.json changed while verifying judgments")
+    verify_export_reviews(run, folder, export, manifest_cases, bd=bd)
+    benchmark = verify_benchmark_digests(run, folder, export, freeze=freeze)
     provenance = _judge_provenance(run, folder, judge, tool, require_claude=require_claude)
     judge_dir = run / f"scoring/results/{judge}"
     judged_urls = {url for url, pr in evaluations.items() if tool in pr and not pr[tool].get("skipped")}
@@ -307,14 +471,15 @@ def verify_judgments(run, folder, judge, export, evaluations, roster, *, require
     if mismatched:
         raise SystemExit(f"{folder}: {judge}'s evaluations count other candidates than the current export on "
                          f"{len(mismatched)} case(s); judge it again with own_judge.py")
-    return bd, provenance
+    return bd, provenance, benchmark
 
 
-def load_verified_judgments(run, folder, judge, roster, *, require_claude=False, load_own_report=False):
-    """Read `export.json`, `benchmark_data.json`, `evaluations.json`, judge provenance files, and
-    (optionally) `own-results.{json,md}` together under shared judge and publication locks
-    (`scoring.lock` before `results.lock`, matching writers' lock order) so concurrent rejudging,
-    exporting, or report switching cannot split the read across generations."""
+def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=False, load_own_report=False):
+    """Read `manifest.json`, `freeze.json`, `export.json`, `benchmark_data.json`, live findings,
+    frozen benchmark files, `evaluations.json`, judge provenance files, and (optionally)
+    `own-results.{json,md}` together under shared judge and publication locks (`scoring.lock` before
+    `results.lock`, matching writers' lock order) so concurrent rejudging, exporting, or report
+    switching cannot split the read across generations."""
     run = Path(run)
     judge_dir = run / f"scoring/results/{judge}"
     with shared_lock(judge_dir / SCORING_LOCK), shared_lock(run / RESULTS_LOCK):
@@ -337,20 +502,40 @@ def load_verified_judgments(run, folder, judge, roster, *, require_claude=False,
                 raise SystemExit(f"{folder} has no own-results.json in the {judge} folder under scoring/results or at its root; "
                                  "judge it with own_judge.py")
         export = json.loads((run / "export.json").read_text())
+        freeze = json.loads((run / "freeze.json").read_text()) if (run / "freeze.json").exists() else None
+        manifest_cases, verified_roster = _parse_verified_manifest(run, folder, export=export, freeze=freeze)
+        if roster is not None and verified_roster != roster:
+            raise SystemExit(f"{folder}: manifest.json changed while loading judgments")
         if load_own_report and own.get("tool") != export["tool"]:
             raise SystemExit(f"{folder}: own-results.json records tool {own.get('tool')!r}, not {export['tool']!r}; "
                              "rescore with own_judge.py")
         evaluations = json.loads((judge_dir / "evaluations.json").read_text())
-        bd, provenance = verify_judgments(run, folder, judge, export, evaluations, roster, require_claude=require_claude)
+        bd, provenance, benchmark = verify_judgments(
+            run, folder, judge, export, evaluations, verified_roster,
+            require_claude=require_claude, manifest_cases=manifest_cases, freeze=freeze,
+        )
         if load_own_report and (own.get("judge") or {}).get("model") != provenance[1]:
             raise SystemExit(f"{folder}: own-results.json records judge model {(own.get('judge') or {}).get('model')!r}, "
                              f"not {provenance[1]!r}; rescore with own_judge.py")
-        return {"export": export, "evaluations": evaluations, "benchmark_data": bd, "provenance": provenance, "own": own}
+        return {
+            "export": export, "evaluations": evaluations, "benchmark_data": bd,
+            "provenance": provenance, "own": own, "revisions": verified_roster,
+            "manifest": manifest_cases, "benchmark": benchmark,
+        }
+
+
+def normalize_provider(value):
+    """Map receipt display names (`Claude Code`, `Codex CLI`) and provider IDs (`claude`, `codex`)
+    to one canonical provider identifier."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    key = value.strip().lower()
+    return PROVIDER_ALIASES.get(key, key)
 
 
 def reviewer_of(run, folder, receipts):
     """Return the verified `(provider, model)` reviewer identity for a run, checking `freeze.json`,
-    `reviewer.json`, and receipt metadata against one another whenever present."""
+    `reviewer.json`, and receipt metadata (both model and provider) against one another whenever present."""
     run = Path(run)
     found = []
     for name in ("freeze.json", "reviewer.json"):
@@ -368,15 +553,24 @@ def reviewer_of(run, folder, receipts):
     rec_models.discard(None)
     if len(rec_models) > 1:
         raise SystemExit(f"{folder}: receipts record multiple reviewer models: {sorted(rec_models)}")
-    rec_providers = {(r.get("benchmark") or {}).get("provider") for r in receipts.values()}
-    rec_providers.discard(None)
+    rec_providers = {}
+    for r in receipts.values():
+        raw_p = (r.get("benchmark") or {}).get("provider")
+        norm_p = normalize_provider(raw_p)
+        if norm_p is not None and norm_p not in rec_providers:
+            rec_providers[norm_p] = raw_p
     if len(rec_providers) > 1:
-        raise SystemExit(f"{folder}: receipts record multiple reviewer providers: {sorted(rec_providers)}")
+        raise SystemExit(f"{folder}: receipts record multiple reviewer providers: {sorted(rec_providers.values())}")
     if found:
         identity = found[0][1]
         if rec_models and next(iter(rec_models)) != identity[1]:
             raise SystemExit(f"{folder}: receipts record reviewer model {next(iter(rec_models))!r}, "
                              f"not {found[0][0]}'s {identity[1]!r}")
+        if rec_providers:
+            norm_rec, raw_rec = next(iter(rec_providers.items()))
+            if norm_rec != normalize_provider(identity[0]):
+                raise SystemExit(f"{folder}: receipts record reviewer provider {raw_rec!r}, "
+                                 f"not {found[0][0]}'s {identity[0]!r}")
         return identity
     if rec_models:
         return (next(iter(rec_providers)) if rec_providers else None, next(iter(rec_models)))

@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 
 from by_pr import by_pull_request
-from checks import (format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, reviewer_of, roster_of, same_path, validate_judge_name, verify_matching_provenance)
+from checks import (format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, reviewer_of, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 JUDGE = validate_judge_name(os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5"))
@@ -49,9 +49,9 @@ CONFIGS = parse_labeled_args(os.sys.argv[1:], kind="configuration")
 
 def load(folder):
     run = BASE / folder
-    frozen_revs = roster_of(run, folder)
-    snap = load_verified_judgments(run, folder, JUDGE, frozen_revs, require_claude=True)
+    snap = load_verified_judgments(run, folder, JUDGE, require_claude=True)
     export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
+    frozen_revs, manifest, benchmark = snap["revisions"], snap["manifest"], snap["benchmark"]
     tier = export.get("tier") or TIER
     tool = export["tool"]
     # The benchmark's own golden comments, as the run's reports read their categories: a copy in the
@@ -73,7 +73,7 @@ def load(folder):
                     "fn": {(url, f["golden_comment"]) for f in r["false_negatives"] if strict(f)},
                     "fp": r["fp"], "candidates": r["total_candidates"]}
     receipts, keys = {}, {}
-    for case in json.loads((run / "manifest.json").read_text()):
+    for case in manifest:
         url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
         keys[url] = key
@@ -90,7 +90,7 @@ def load(folder):
     reviewer = reviewer_of(run, folder, receipts)
     return {"export": export, "tier": tier, "limit": export.get("max_input_tokens"), "prs": prs, "receipts": receipts,
             "keys": keys, "attempts": attempts, "folder": folder, "assay": revisions, "revisions": frozen_revs,
-            "provenance": provenance, "reviewer": reviewer}
+            "provenance": provenance, "reviewer": reviewer, "benchmark": benchmark}
 
 data = [[load(folder) for folder in folders.split(",")] for _, folders in CONFIGS]
 for (name, _), row in zip(CONFIGS, data):
@@ -130,6 +130,7 @@ for row in data:
         universe = set().union(*(p["tp"] | p["fn"] for p in run["prs"].values()))
         if universe != GOLDEN:
             sys.exit(f"{run['folder']} judges other golden comments than {data[0][0]['folder']}")
+verify_matching_benchmark([(f"{name} ({label})", run["benchmark"]) for (name, _), row in zip(CONFIGS, data) for label, run in zip(REVIEWERS, row)])
 
 
 # What each configuration froze: its limit and tier, which its three runs share.

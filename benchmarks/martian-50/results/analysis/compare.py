@@ -21,7 +21,7 @@ import statistics
 from collections import Counter
 from pathlib import Path
 
-from checks import (load_verified_judgments, parse_labeled_args, roster_of, validate_judge_name, verify_matching_provenance)
+from checks import (load_verified_judgments, parse_labeled_args, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 RUNS = parse_labeled_args(
@@ -47,13 +47,13 @@ def pct(a, b):
 
 def load(folder):
     run = BASE / folder
-    revisions = roster_of(run, folder)
-    snap = load_verified_judgments(run, folder, JUDGE, revisions, require_claude=True, load_own_report=True)
+    snap = load_verified_judgments(run, folder, JUDGE, require_claude=True, load_own_report=True)
     export, evaluations, own, provenance = snap["export"], snap["evaluations"], snap["own"], snap["provenance"]
+    revisions, manifest, benchmark = snap["revisions"], snap["manifest"], snap["benchmark"]
     tier = export.get("tier") or TIER
     tool = export["tool"]
     states, receipts = {}, {}
-    for case in json.loads((run / "manifest.json").read_text()):
+    for case in manifest:
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
         url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
         states[url] = export["cases_by_key"][key]["state"]
@@ -79,7 +79,7 @@ def load(folder):
         state = json.loads(path.read_text()).get("state")
         attempts["published" if state in ("reviewed", "degraded") else "refused: " + str(state)] += 1
     return {"tool": tool, "rows": rows, "states": states, "receipts": receipts, "revisions": revisions, "scorer": scorer,
-            "export": export, "attempts": attempts, "own": own, "provenance": provenance,
+            "export": export, "attempts": attempts, "own": own, "provenance": provenance, "benchmark": benchmark,
             "categories": scorer._load_golden_categories(run / "martian/offline/results")}
 
 
@@ -131,6 +131,7 @@ for label in LABELS:
     if data[label]["revisions"] != revisions:
         raise SystemExit(f"{label} froze different base or head revisions than {LABELS[0]}; only runs on the same frozen "
                          "revisions can be compared.")
+verify_matching_benchmark([(label, data[label]["benchmark"]) for label in LABELS])
 
 def cut(label):
     """The cases whose prompt left files out of the change."""
