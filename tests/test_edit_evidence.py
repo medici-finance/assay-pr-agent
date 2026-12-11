@@ -1986,6 +1986,35 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"pkg/config.py": "def load(path):\n    return read(path)\n", "pkg/sub/run.py": callers[1]})
         self.assertEqual(self.evidence(before, head, shown="pkg/config.py"), ["Possible caller pkg/sub/run.py:2: cfg = load(name)"])
 
+    def test_a_relative_package_attribute_does_not_prove_a_submodule_caller(self):
+        base = self.commit({
+            "pkg/__init__.py": "# Package initializer\n",
+            "pkg/settings.py": "config = object()\n",
+            "pkg/config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+            "pkg/sub/run.py": "pass\n",
+        })
+        head = self.commit({
+            "pkg/__init__.py": "from .settings import config\n",
+            "pkg/config.py": "def load(path):\n    return read(path)\n",
+            "pkg/sub/run.py": "from .. import config\ncfg = config.load(name)\n",
+        })
+        self.assertEqual(self.evidence(base, head, shown="pkg/config.py"), [])
+        unshadowed = self.commit({"pkg/__init__.py": ""})
+        self.assertEqual(self.evidence(base, unshadowed, shown="pkg/config.py"),
+                         ["Possible caller pkg/sub/run.py:2: cfg = config.load(name)"])
+        for initializer in (
+            "from . import config\n",
+            "config = None\nimport pkg.config as config\n",
+            "from . import config as _config\nconfig = _config\n",
+            "from . import config\ndef __getattr__(name): raise AttributeError(name)\n",
+        ):
+            reexported = self.commit({"pkg/__init__.py": initializer})
+            self.assertEqual(self.evidence(base, reexported, shown="pkg/config.py"),
+                             ["Possible caller pkg/sub/run.py:2: cfg = config.load(name)"])
+        explicit = self.commit({"pkg/sub/run.py": "from ..config import load\ncfg = load(name)\n"})
+        self.assertEqual(self.evidence(base, explicit, shown="pkg/config.py"),
+                         ["Possible caller pkg/sub/run.py:2: cfg = load(name)"])
+
     def test_a_receiver_imported_from_another_module_is_judged_by_its_name_and_its_module_is_not_read(self):
         # Whether an imported name is a router is in a module the patch does not show. It is not read:
         # no file is, on the say of a changed line, beyond the changed files themselves.
