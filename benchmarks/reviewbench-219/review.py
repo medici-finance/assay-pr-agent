@@ -70,7 +70,7 @@ def steps(case, login, tier, repo, commit, key):
     that ends the review is answered inside these frames, see `terminate`."""
     global claiming, claimed, published, kept
     try:
-        bind_reviewer(root, reviewer)
+        bind_reviewer(root, reviewer, limit)
     except ValueError as error:
         sys.exit(str(error))
     # From the claim on, whatever ends the review gives its account of the claim back.
@@ -95,12 +95,14 @@ def steps(case, login, tier, repo, commit, key):
         code = cli.main()
     report = json.loads(output.getvalue())
     report.update(benchmark={"model": model, "provider": REVIEWERS[provider], "authentication": login,
-                             "requested_tier": tier, "assay_commit": commit, "assay_tag": pin["tag"], "elapsed_seconds": round(time.monotonic()-started, 2)})
+                             "requested_tier": tier, "assay_commit": commit, "assay_tag": pin["tag"], "elapsed_seconds": round(time.monotonic()-started, 2),
+                             # The limit this review was given, as its run's later reviews read it.
+                             "prompt_limit": limit})
     pr = {name: case[name] for name in ("repo", "base", "head")} | {"pr_number": int(case["pr_number"])}
     # The run is checked again under the claim lock: a run whose tie moved while this review was
     # reviewing takes nothing from it.
     try:
-        findings = publish_review(root, reviewer, root / tier, key, report, pr, agent)
+        findings = publish_review(root, reviewer, root / tier, key, report, pr, agent, limit)
     except ValueError as error:
         sys.exit(str(error))
     published = findings is not None
@@ -123,8 +125,8 @@ if not checkout_holds(repo, case):
     sys.exit(f"{repo} is not a working checkout of this case at its head that holds its base")
 key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
 # Before any model work, and after everything a review reads has been checked: one run directory
-# holds the reviews of one reviewer. The first review to get here ties its run, and every review
-# is counted among those of its reviewer running in it.
+# holds the reviews of one reviewer within one prompt limit. The first review to get here ties its
+# run, and every review is counted among those of its reviewer running in it.
 claiming = True
 try:
     report, findings = steps(case, login, tier, repo, commit, key)

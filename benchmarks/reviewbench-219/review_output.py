@@ -40,6 +40,11 @@ LIMIT = "prompt-limit.json"
 # started. A review that then finds a limit file in the run is refused: the run's reviews would not all
 # run within one limit.
 NO_LIMIT = "none"
+# Where a run's tie, a review or a receipt does not say a prompt limit. None says that the review runs
+# within the limit the pinned package reads from its own settings, so another mark is needed for a tie
+# from before ties carried the limit, a review that does not say, and a receipt from before the limit
+# was recorded.
+UNSAID = object()
 
 
 def validate_reviewer(value):
@@ -110,8 +115,10 @@ def kept_environment():
     return env
 
 
-def reviewers_so_far(root):
-    """The provider CLIs and models that wrote the reviews already published in a run."""
+def published_reviews(root):
+    """The reviews already published in a run, as (provider, model, prompt limit) for each: who wrote
+    it, and the limit its review was given, as `review.py` records it, or UNSAID where the receipt is
+    from before the limit was recorded."""
     written = set()
     for tier in TIERS:
         for candidate_path in sorted((Path(root) / tier / "findings").glob("*.json")):
@@ -133,17 +140,50 @@ def reviewers_so_far(root):
                 if digest(raw) != candidate["receipt_sha256"]:
                     raise ValueError
                 benchmark = json.loads(raw)["benchmark"]
-                # The provider and the model are plain words in a receipt. Anything else is a damaged
-                # one, named here as the others are.
+                # The provider and the model are plain words in a receipt, and the prompt limit a whole
+                # number of tokens or none, as a review is given one. Anything else is a damaged one,
+                # named here as the others are.
                 provider, model = benchmark["provider"], benchmark["model"]
                 if not (isinstance(provider, str) and isinstance(model, str)):
                     raise ValueError
-                written.add((provider, model))
+                limit = benchmark["prompt_limit"] if "prompt_limit" in benchmark else UNSAID
+                if limit is not UNSAID and not (limit is None or type(limit) is int and limit >= 1):
+                    raise ValueError
+                written.add((provider, model, limit))
             except (OSError, ValueError, KeyError, TypeError):
                 raise ValueError(f"the receipt of {candidate_path.stem} under {tier} is missing or is not the one its findings "
-                                 "were scored from, so the reviewer that wrote it is unknown. Restore it, or remove that "
-                                 "case's findings and attempts to review it again.") from None
+                                 "were scored from, so the reviewer that wrote it, and the limit it ran within, are unknown. "
+                                 "Restore it, or remove that case's findings and attempts to review it again.") from None
     return written
+
+
+def reviewers_so_far(root):
+    """The provider CLIs and models that wrote the reviews already published in a run."""
+    return {(provider, model) for provider, model, _ in published_reviews(root)}
+
+
+def limits_so_far(root):
+    """The prompt limits the reviews already published in a run were given, where their receipts say."""
+    return {limit for _, _, limit in published_reviews(root) if limit is not UNSAID}
+
+
+def runs_within(limit):
+    """A prompt limit as a refusal names the one a review would run within."""
+    return "the limit the pinned package reads from its own settings" if limit is None else f"{limit} tokens"
+
+
+def written_within(limit):
+    """A prompt limit as a refusal names the one a run's reviews were written within."""
+    return "no prompt limit" if limit is None else f"a prompt limit of {limit} tokens"
+
+
+def check_limit(root, limit):
+    """Refuse a prompt limit other than the ones a run's published reviews were written within."""
+    others = sorted(limits_so_far(root) - {limit}, key=lambda limit: (limit is not None, limit))
+    if others:
+        raise ValueError(f"this run's reviews were written within {' and '.join(written_within(other) for other in others)}, "
+                         f"and this review would run within {runs_within(limit)}. "
+                         "Prepare a new run directory for another limit.")
 
 
 def check_reviewer(root, reviewer):
@@ -157,13 +197,16 @@ def check_reviewer(root, reviewer):
                          "Prepare a new run directory for another reviewer.")
 
 
-def check_run(root, reviewer):
-    """Refuse, reading only, a reviewer other than the one this run belongs to: its tie when it has
-    one, else the reviews already published in it."""
-    if not check_tie(root, reviewer):
+def check_run(root, reviewer, limit=UNSAID):
+    """Refuse, reading only, a reviewer other than the one this run belongs to, and, where one is
+    given, a prompt limit other than the one its reviews run within: its tie when it has one, else
+    the reviews already published in it."""
+    if not check_tie(root, reviewer, limit):
         # No tie, or one given back while it was being read: the run is judged by its published
         # reviews, as one that had none is.
         check_reviewer(root, reviewer)
+        if limit is not UNSAID:
+            check_limit(root, limit)
 
 
 # The file that ties a run to the first reviewer to start a review in it, and the lock a claimer
@@ -183,18 +226,38 @@ def tied_message(bound, reviewer):
             "Prepare a new run directory for another reviewer.")
 
 
+def tied_limit_message(tied, limit):
+    first = "this run is tied to no prompt limit" if tied is None else f"this run is tied to a prompt limit of {tied} tokens"
+    return f"{first}, and this review would run within {runs_within(limit)}. Prepare a new run directory for another limit."
+
+
 def read_tie(path):
-    """The reviewer a run is tied to and how many of its reviews are running, as (reviewer, count).
-    The count is in the tie only while some are."""
+    """The reviewer a run is tied to, how many of its reviews are running, and the prompt limit it is
+    tied to, as (reviewer, count, limit). The count is in the tie only while some are, and the limit
+    only since ties carried one: UNSAID where this one does not."""
     try:
         value = json.loads(path.read_text())
         running = value.get("running", 0)
         reviewer = validate_reviewer({name: value[name] for name in ("provider", "model")})
         if type(running) is not int or running < 0:
             raise ValueError
+        limit = value.get("limit", UNSAID)
+        if limit is not UNSAID and not (limit is None or type(limit) is int and limit >= 1):
+            raise ValueError
     except (ValueError, TypeError, KeyError, AttributeError):
         raise ValueError(f"{BOUND} in this run is not a reviewer. Restore it, or prepare a new run directory.") from None
-    return reviewer, running
+    return reviewer, running, limit
+
+
+def tie_value(bound, running, limit):
+    """The tie as it is written: the count only while some review is running, and the limit only where
+    the tie says one."""
+    value = dict(bound)
+    if running:
+        value["running"] = running
+    if limit is not UNSAID:
+        value["limit"] = limit
+    return value
 
 
 def write_tie(path, value):
@@ -225,14 +288,16 @@ def take(claim, wait):
 holding = False
 
 
-def bind_reviewer(root, reviewer):
-    """Tie a run to one reviewer before a review starts in it, refuse to add another, and count the
-    review among those of that reviewer running in it, for `end_review` to give back.
+def bind_reviewer(root, reviewer, limit=UNSAID):
+    """Tie a run to one reviewer, and where the review says one to one prompt limit, before a review
+    starts in it, refuse to add another, and count the review among those of that reviewer running
+    in it, for `end_review` to give back.
 
     The run's reviewer.json must still name that reviewer when the tie is claimed, whether the run
     is tied there or already was. A run directory that holds reviews from before it was tied is
-    judged by those. Nothing is checked once the lock is given up: the claim is the last thing
-    done under it, so nothing can refuse a review that has already been counted."""
+    judged by those, and so is a tie from before ties carried the limit, which then says the limit
+    of this review. Nothing is checked once the lock is given up: the claim is the last thing done
+    under it, so nothing can refuse a review that has already been counted."""
     path = Path(root) / BOUND
     # One claimer at a time. The system releases the lock if a claimer is killed.
     global holding
@@ -245,43 +310,56 @@ def bind_reviewer(root, reviewer):
             raise ValueError("reviewer.json changed while this review was starting, so its reviews would not all come "
                              "from one reviewer. Start the review again.")
         try:
-            bound, running = read_tie(path)
+            bound, running, tied = read_tie(path)
         except FileNotFoundError:
             # No tie, or one given back as it was read.
             bound = None
         if bound is None:
             # A run directory with reviews from before it was tied is judged by those, once.
             check_reviewer(root, reviewer)
-            value = dict(reviewer, running=1)
+            if limit is not UNSAID:
+                check_limit(root, limit)
+            bound, running, tied = reviewer, 0, limit
         else:
             if bound != reviewer:
                 raise ValueError(tied_message(bound, reviewer))
-            value = dict(bound, running=running + 1)
-        write_tie(path, value)
+            # A tie from before ties carried the limit is judged by the run's published reviews, once.
+            if tied is UNSAID:
+                if limit is not UNSAID:
+                    check_limit(root, limit)
+                tied = limit
+            elif limit is not UNSAID and tied != limit:
+                raise ValueError(tied_limit_message(tied, limit))
+        write_tie(path, tie_value(bound, running + 1, tied))
 
 
-def check_tie(root, reviewer):
-    """Refuse a reviewer other than the one a run is tied to. Reads only; a run that is not tied,
-    or whose tie is given back as it is read, passes. Returns whether it found a tie."""
+def check_tie(root, reviewer, limit=UNSAID):
+    """Refuse a reviewer other than the one a run is tied to, and, where one is given, a prompt limit
+    other than the one it is tied to. Reads only; a run that is not tied, or whose tie is given back
+    as it is read, passes, as does a tie from before ties carried the limit. Returns whether it found
+    a tie."""
     path = Path(root) / BOUND
     try:
-        bound, _ = read_tie(path)
+        bound, _, tied = read_tie(path)
     except FileNotFoundError:
         return False
     if bound != reviewer:
         raise ValueError(tied_message(bound, reviewer))
+    if limit is not UNSAID and tied is not UNSAID and tied != limit:
+        raise ValueError(tied_limit_message(tied, limit))
     return True
 
 
-def publish_review(root, reviewer, directory, key, report, pr, agent):
-    """Record a review in a run that is still tied to its reviewer. A review ties its run before it
-    reviews, and its own claim keeps that tie from being given back, so a run without one here had
-    it removed meanwhile: an untied run is judged by what it holds, and must not come to hold this.
-    The claim lock is held from the check to the write: a tie taken by another reviewer while this
-    review was reviewing stops the publication too, and nothing is written."""
+def publish_review(root, reviewer, directory, key, report, pr, agent, limit=UNSAID):
+    """Record a review in a run that is still tied to its reviewer, and, where the review says one,
+    to its prompt limit. A review ties its run before it reviews, and its own claim keeps that tie
+    from being given back, so a run without one here had it removed meanwhile: an untied run is
+    judged by what it holds, and must not come to hold this. The claim lock is held from the check
+    to the write: a tie taken by another reviewer, or tied to another limit, while this review was
+    reviewing stops the publication too, and nothing is written."""
     with (Path(root) / CLAIM).open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
-        if not check_tie(root, reviewer):
+        if not check_tie(root, reviewer, limit):
             raise ValueError(f"{BOUND} was removed while this review was reviewing, so the run is no longer tied to a "
                              "reviewer. Restore it, or prepare a new run directory.")
         return record_review(directory, key, report, pr, agent)
@@ -309,7 +387,7 @@ def end_review(root, reviewer, published, wait=None):
         elif not take(claim, wait):
             return False
         try:
-            bound, running = read_tie(path)
+            bound, running, tied = read_tie(path)
         except FileNotFoundError:
             # Removed as it was about to be read: an absent tie is a claim already given back.
             return
@@ -321,7 +399,7 @@ def end_review(root, reviewer, published, wait=None):
         running -= 1
         if running or published:
             # The count is in the tie only while some are.
-            write_tie(path, dict(bound, running=running) if running else bound)
+            write_tie(path, tie_value(bound, running, tied))
             return
         try:
             empty = not reviewers_so_far(root)
@@ -329,14 +407,14 @@ def end_review(root, reviewer, published, wait=None):
             # A published review whose receipt cannot be read: the run is not empty, and this is not
             # the place that says so. The count this review gave up is kept, so a later review that
             # fails is still the last.
-            write_tie(path, bound)
+            write_tie(path, tie_value(bound, 0, tied))
             return
         if empty:
             # One removed meanwhile is already given back.
             with contextlib.suppress(FileNotFoundError):
                 path.unlink()
         else:
-            write_tie(path, bound)
+            write_tie(path, tie_value(bound, 0, tied))
 
 
 # The requests that end a process where they find it, which a review turns into an interruption:

@@ -126,13 +126,14 @@ def main():
     indices = list(dict.fromkeys(indices))
     if not all(0 <= index < len(cases) for index in indices):
         sys.exit("case index outside frozen roster")
-    # Before any checkout: a resume continues one run, whose reviews all come from one reviewer.
+    # Before any checkout: a resume continues one run, whose reviews all come from one reviewer and
+    # run within one prompt limit.
     # Read only. A run is known by its tie when it has one, else by its published reviews. A run is
     # tied by the first review that gets as far as reviewing; a run whose every fetch failed has no
     # tie, and one whose last review ended without publishing gives it back, so another reviewer
     # may take either.
     try:
-        check_run(root, reviewer)
+        check_run(root, reviewer, None if limit is None else int(limit))
     except ValueError as error:
         sys.exit(str(error))
     lock = (root / "review.lock").open("a")
