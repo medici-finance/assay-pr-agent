@@ -11,13 +11,19 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import procgroup
-from review_output import REVIEWERS, check_tie, kept_environment, load_reviewer, signed_in
+from review_output import (FROZEN, NO_LIMIT, REVIEWERS, TIERS, Unreadable, check_run, kept_environment, load_reviewer,
+                           signed_in)
 
 root = Path(__file__).resolve().parent
 cases = []
 stop = threading.Event()
-# The reviewer of a run, read once at startup so a resume cannot change it.
+# The reviewer, the tier and the prompt limit of a run, read once at startup so a resume cannot
+# change them.
 reviewer = None
+tier = None
+# The prompt limit each of a run's reviews runs within, where its freeze names one. None leaves each
+# to the limit the pinned package reads from its own settings.
+limit = None
 # The same narrow environment the ReviewBench runner gives a review: no forge token or setting,
 # and the settings a review invoked by hand keeps, so both find the provider's configuration.
 env = kept_environment()
@@ -38,8 +44,6 @@ def review(index):
     provider, model = reviewer["provider"], reviewer["model"]
     nwo, base, head = (case[k] for k in ("nwo", "base", "head"))
     assert re.fullmatch(r"[\w.-]+/[\w.-]+", nwo) and all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head))
-    freeze = json.loads((root / "freeze.json").read_text())
-    tier, limit = freeze["tier"], freeze.get("max_input_tokens")
     key = f"{nwo.replace('/', '_')}_{case['pr_number']}-{head[:8]}"
     if (root / tier / "findings" / (key + ".json")).exists() or stop.is_set():
         return
@@ -59,11 +63,12 @@ def review(index):
         print(f"[{index + 1}/{len(cases)}] {key} {tier}{within} {REVIEWERS[provider]} {model}", flush=True)
         # Its own process group: a timeout or shutdown also stops the CLI processes it started.
         # The review asks the provider CLI for the login itself, so its receipt names what the CLI
-        # reported before it. It is given the reviewer this run was frozen for, confirms the checkout
-        # holds both revisions of its case, and only then ties the run.
-        # A run that froze a prompt limit has its reviews run within it; without one, the pinned
-        # package reads its own.
-        started = [str(provider), str(model)] + ([str(limit)] if limit is not None else [])
+        # reported before it. It is given the reviewer, the tier and the prompt limit this run was
+        # frozen for, confirms the checkout holds both revisions of its case, and only then ties the
+        # run. The limit is the freeze's, or `none` where the freeze names none, which leaves the
+        # review to the pinned package's own. `frozen` follows, and says it is the run's own as
+        # the runner read it once at startup.
+        started = [str(provider), str(model), str(limit) if limit is not None else NO_LIMIT, FROZEN]
         code = procgroup.run([sys.executable, str(root / "review.py"), str(index), tier, str(repo), *started], env=env, cwd=root,
                              timeout=2000)
         if code:
@@ -72,7 +77,7 @@ def review(index):
 
 
 def main():
-    global reviewer
+    global reviewer, tier, limit
     if not ((root / "freeze.json").exists() and (root / "assay-pin.json").exists()):
         sys.exit("This run has no frozen roster. Run prepare.sh in a new directory.")
     cases.extend(json.loads((root / "manifest.json").read_text()))
@@ -83,31 +88,43 @@ def main():
     # that were never frozen, and the run could not be scored.
     if hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest() != freeze["manifest_sha256"]:
         sys.exit("the manifest differs from the frozen roster. Restore it, or prepare a new run directory.")
+    # The tier and the prompt limit every review of this run runs within, read once here and given to
+    # each, so that a freeze edited while the run goes on changes no review the runner starts.
+    tier, limit = freeze.get("tier"), freeze.get("max_input_tokens")
+    # JSON `true` reads as an int in Python, and is no number of tokens.
+    if tier not in TIERS or (limit is not None and not (type(limit) is int and limit >= 1)):
+        sys.exit("freeze.json in this run names a tier or a prompt limit no review can run within. "
+                 "Prepare a new run directory.")
     try:
         reviewer = load_reviewer(root)
+    except Unreadable as error:
+        sys.exit(f"{error}. Fix it, or prepare a new run directory.")
     except ValueError as error:
         sys.exit(f"reviewer.json in this run is not a reviewer ({error}). Fix it, or prepare a new run directory.")
     provider = reviewer["provider"]
-    # An early refusal before any checkout; each review then asks the provider CLI itself.
-    if signed_in(provider, env) is None:
-        sys.exit(f"{REVIEWERS[provider]} subscription login required.")
     # The freeze binds the reviewer. A resume by another one is refused before any review.
     if reviewer != freeze["reviewer"]:
         sys.exit(f"this run was frozen for {freeze['reviewer_label']} {freeze['reviewer']['model']}, and its reviewer is now "
                  f"{REVIEWERS[provider]} {reviewer['model']}. Prepare a new run directory for another reviewer.")
+    # Before the provider is asked for its login, and before any checkout: read only. A resume
+    # continues one run, whose reviews all come from one reviewer and run within one prompt limit.
+    # The runner writes no tie. Each review ties its run once it has passed every other check, so a
+    # run in which no review got that far can be taken by another reviewer; one that did is known by
+    # its tie when it has one, else by the reviews it has published, and a run tied or published
+    # within another limit than the freeze names is refused here as a review would refuse it.
+    try:
+        check_run(root, reviewer, limit)
+    except ValueError as error:
+        sys.exit(str(error))
+    # An early refusal before any checkout; each review then asks the provider CLI itself.
+    if signed_in(provider, env) is None:
+        sys.exit(f"{REVIEWERS[provider]} subscription login required.")
     # Without indices every case is visited; a case already reviewed is skipped.
     args = sys.argv[1:]
     indices = [int(i) for i in args] if args else range(len(cases))
     indices = list(dict.fromkeys(indices))
     if not all(0 <= index < len(cases) for index in indices):
         sys.exit("case index outside frozen roster")
-    # Before any checkout, read only: a run that a review has tied to another reviewer is refused.
-    # The runner writes no tie. Each review ties its run once it has passed every other check, so a
-    # run in which no review got that far can be taken by another reviewer.
-    try:
-        check_tie(root, reviewer)
-    except ValueError as error:
-        sys.exit(str(error))
     lock = (root / "review.lock").open("a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

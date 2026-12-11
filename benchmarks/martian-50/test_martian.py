@@ -849,9 +849,10 @@ class Preparation(unittest.TestCase):
 
 class Runner(unittest.TestCase):
     def tearDown(self):
-        # The runner keeps its roster and its stop flag in module globals.
+        # The runner keeps its roster, its reviewer, tier and limit, and its stop flag in module globals.
         run.cases.clear()
         run.stop.clear()
+        run.tier = run.limit = None
 
     @staticmethod
     def frozen(folder, reviewer, frozen=None):
@@ -905,7 +906,7 @@ class Runner(unittest.TestCase):
                     else:
                         # Past the freeze; the case asked for is outside the roster.
                         self.assertEqual(stopped.exception.code, "case index outside frozen roster")
-            # No login stops the run before the freeze is read.
+            # No login stops the run before any review.
             run.cases.clear()
             self.frozen(Path(tmp), sonnet)
             with patch.object(run, "signed_in", return_value=None), self.assertRaises(SystemExit) as stopped:
@@ -917,13 +918,16 @@ class Runner(unittest.TestCase):
     def test_a_run_whose_reviewer_json_is_not_a_reviewer_says_so(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
         for bad in ("not json", json.dumps({"provider": "cursor", "model": "m"}), json.dumps({"provider": "claude"})):
-            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp, \
-                    patch.object(run, "root", Path(tmp)), patch.object(run, "signed_in") as login, \
-                    patch.object(sys, "argv", ["run.py"]), self.assertRaises(SystemExit) as stopped:
-                self.frozen(Path(tmp), sonnet)
-                (Path(tmp) / "reviewer.json").write_text(bad)
-                run.main()
-                # One sentence that names the file, and no traceback; no login was asked for.
+            with self.subTest(bad=bad):
+                with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
+                        patch.object(run, "signed_in") as login, \
+                        patch.object(sys, "argv", ["run.py"]), self.assertRaises(SystemExit) as stopped:
+                    self.frozen(Path(tmp), sonnet)
+                    (Path(tmp) / "reviewer.json").write_text(bad)
+                    run.main()
+                run.cases.clear()
+                # One sentence that names the file, and no traceback; no login was asked for. Judged
+                # outside the block above: the exception that ends `main` leaves it first.
                 self.assertTrue(stopped.exception.code.startswith("reviewer.json in this run is not a reviewer ("),
                                 str(stopped.exception.code))
                 self.assertTrue(stopped.exception.code.endswith("). Fix it, or prepare a new run directory."))
@@ -932,7 +936,7 @@ class Runner(unittest.TestCase):
     def test_the_runner_checks_the_tie_and_writes_none(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
         with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
-                patch.object(run, "signed_in", return_value="Claude Code login (claude.ai)"), \
+                patch.object(run, "signed_in", return_value="Claude Code login (claude.ai)") as login, \
                 patch.object(run, "review", lambda index: None), patch.object(run.procgroup, "exit_on_signals"):
             self.frozen(Path(tmp), sonnet)
             # A case outside the roster is refused first: no review could start.
@@ -947,19 +951,22 @@ class Runner(unittest.TestCase):
             run.cases.clear()
             # The runner writes no tie: each review it starts ties the run once it can review.
             self.assertFalse((Path(tmp) / review_output.BOUND).exists())
-            # A run that a review has tied to another reviewer is refused before any checkout, tie untouched.
+            # A run that a review has tied to another reviewer is refused before any checkout, tie
+            # untouched, and before the provider is asked for its login.
             sol = {"provider": "codex", "model": "gpt-7.0-sol"}
             # A review of this run tied it while its reviewer was another one.
             (Path(tmp) / "reviewer.json").write_text(json.dumps(sol))
             review_output.bind_reviewer(Path(tmp), sol)
             (Path(tmp) / "reviewer.json").write_text(json.dumps(sonnet))
             run.stop.clear()
+            login.reset_mock()
             with patch.object(sys, "argv", ["run.py", "0"]), self.assertRaises(SystemExit) as stopped:
                 run.main()
             run.cases.clear()
             self.assertEqual(stopped.exception.code,
                              "this run is tied to Codex CLI gpt-7.0-sol, and its reviewer is now Claude Code claude-sonnet-5-5. "
                              "Prepare a new run directory for another reviewer.")
+            login.assert_not_called()
             # Untouched, the review that tied it still counted as running.
             self.assertEqual(json.loads((Path(tmp) / review_output.BOUND).read_text()), dict(sol, running=1))
             (Path(tmp) / review_output.BOUND).unlink()
@@ -973,6 +980,88 @@ class Runner(unittest.TestCase):
                              "this run was frozen for Claude Code claude-sonnet-5-5, and its reviewer is now "
                              "Codex CLI gpt-7.0-sol. Prepare a new run directory for another reviewer.")
 
+    def test_a_run_tied_or_published_within_another_limit_than_its_freeze_names_is_refused_before_the_login(self):
+        # The runner judges the run by the limit its freeze names, as a review it starts judges it by
+        # the limit it is given, and before any review or login.
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        agent = "assay-regular-claude-sonnet-5-5"
+        pr = {"repo": "r", "base": "b", "head": "h", "pr_number": 1}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
+                patch.object(run, "signed_in") as login, patch.object(run, "review") as review, \
+                patch.object(run.procgroup, "exit_on_signals"), patch.object(sys, "argv", ["run.py"]):
+            login.return_value = "Claude Code login (claude.ai)"
+            folder = Path(tmp)
+            self.frozen(folder, sonnet)
+            freeze = json.loads((folder / "freeze.json").read_text())
+            def frozen_within(limit):
+                """Refreeze the run within `limit`, none included, without touching the roster."""
+                if limit is None:
+                    freeze.pop("max_input_tokens", None)
+                else:
+                    freeze["max_input_tokens"] = limit
+                (folder / "freeze.json").write_text(json.dumps(freeze))
+            def refused():
+                """Start the runner: the one sentence it ends with, after no login and no review."""
+                run.cases.clear()
+                run.stop.clear()
+                login.reset_mock()
+                review.reset_mock()
+                with self.assertRaises(SystemExit) as stopped:
+                    run.main()
+                run.cases.clear()
+                login.assert_not_called()
+                review.assert_not_called()
+                return stopped.exception.code
+            # A review tied the run within 6000 tokens; the freeze is edited to name 40000.
+            frozen_within(40000)
+            review_output.bind_reviewer(folder, sonnet, 6000)
+            self.assertEqual(refused(), "this run is tied to a prompt limit of 6000 tokens, and this review would run within "
+                                        "40000 tokens. Prepare a new run directory for another limit.")
+            # Untouched, the review that tied it still counted as running.
+            self.assertEqual(json.loads((folder / review_output.BOUND).read_text()), dict(sonnet, running=1, limit=6000))
+            # A run frozen within no limit does not resume one tied to a limit.
+            frozen_within(None)
+            self.assertEqual(refused(), "this run is tied to a prompt limit of 6000 tokens, and this review would run within the "
+                                        "limit the pinned package reads from its own settings. Prepare a new run directory "
+                                        "for another limit.")
+            self.assertEqual(json.loads((folder / review_output.BOUND).read_text()), dict(sonnet, running=1, limit=6000))
+            (folder / review_output.BOUND).unlink()
+            # With no tie, a run is known by its published reviews: one was written within 6000 tokens.
+            frozen_within(40000)
+            report = {"state": "reviewed", "findings": [], "base_input_tokens": 6000, "benchmark": {
+                "provider": review_output.REVIEWERS[sonnet["provider"]], "model": sonnet["model"],
+                "prompt_limit": 6000, "requested_tier": "regular",
+                "assay_commit": COMMIT, "assay_tag": None}}
+            review_output.record_review(folder / "regular", "octo_cat_1-" + "b" * 8, report, pr, agent)
+            self.assertEqual(refused(), "this run's reviews were written within a prompt limit of 6000 tokens, and this review "
+                                        "would run within 40000 tokens. Prepare a new run directory for another limit.")
+            # Within the limit its reviews ran within, the run is resumed, and every case is visited.
+            frozen_within(6000)
+            run.cases.clear()
+            run.stop.clear()
+            run.main()
+            run.cases.clear()
+            self.assertEqual(review.call_count, 50)
+            login.assert_called_once()
+            # The runner still writes no tie.
+            self.assertFalse((folder / review_output.BOUND).exists())
+
+    def test_a_run_whose_reviewer_json_cannot_be_read_says_so(self):
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
+                patch.object(run, "signed_in") as login, patch.object(sys, "argv", ["run.py"]), \
+                self.assertRaises(SystemExit) as stopped:
+            self.frozen(Path(tmp), sonnet)
+            (Path(tmp) / "reviewer.json").unlink()
+            (Path(tmp) / "reviewer.json").mkdir()
+            run.main()
+        run.cases.clear()
+        # One sentence that names the file and the system's reason; no traceback, and no login. Judged
+        # outside the block above: the exception that ends `main` leaves it first.
+        self.assertEqual(stopped.exception.code, "reviewer.json in this run cannot be read (Is a directory). "
+                                                 "Fix it, or prepare a new run directory.")
+        login.assert_not_called()
+
     def test_the_runner_starts_a_review_with_the_frozen_reviewer_and_no_login(self):
         case = {"nwo": "ai-code-review-evaluation/octo-cat__PR1__20260101", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
         started = []
@@ -985,8 +1074,8 @@ class Runner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.frozen(Path(tmp), sonnet)
             with patch.object(run, "root", Path(tmp)), patch.object(run, "reviewer", sonnet), \
+                    patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
                     patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
-                    patch.object(run, "fetch"), \
                     patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)), \
                     patch.object(run.procgroup, "run", side_effect=start):
                 run.review(0)
@@ -995,10 +1084,11 @@ class Runner(unittest.TestCase):
             self.assertEqual(command[:3], [sys.executable, str(Path(tmp) / "review.py"), "0"])
             self.assertEqual(command[3], "regular")
             self.assertTrue(command[4].endswith("/repo"))
-            # A case, a tier and a checkout, then the reviewer this run was frozen for. No login travels
+            # A case, a tier and a checkout, then the reviewer this run was frozen for, `none` where
+            # the freeze names no limit, and `frozen`, which says the runner read it. No login travels
             # to a review: it asks its provider CLI itself.
-            self.assertEqual(command[5:], ["claude", "claude-sonnet-5-5"])
-            self.assertEqual(len(command), 7)
+            self.assertEqual(command[5:], ["claude", "claude-sonnet-5-5", "none", "frozen"])
+            self.assertEqual(len(command), 9)
             self.assertIs(environments[0], run.env)
             self.assertNotIn("login", json.dumps(run.env))
             # The runner's environment is the one a review invoked by hand keeps, and nothing else.
@@ -1008,37 +1098,86 @@ class Runner(unittest.TestCase):
             self.assertFalse({"GH_TOKEN", "ANTHROPIC_API_KEY"} & set(environment))
 
     def test_a_run_frozen_with_a_prompt_limit_gives_it_to_each_review(self):
-        case = {"nwo": "ai-code-review-evaluation/octo-cat__PR1__20260101", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
-        started = []
+        # Through the runner's own start: it reads the tier and the limit once, with the reviewer, and
+        # gives them to each review, whatever the freeze says by then.
+        cases = [{"nwo": "ai-code-review-evaluation/octo-cat__PR1__20260101", "pr_number": number,
+                  "base": sha(f"base {number}")[:40], "head": sha(f"head {number}")[:40]} for number in (1, 2)]
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        started = []
+        saved = {}
+        real_pool = run.ThreadPoolExecutor
         def start(args, **options):
             started.append(args)
+            # The freeze is edited to another tier and another limit once the first review has started.
+            if len(started) == 1:
+                freeze = json.loads((run.root / "freeze.json").read_text())
+                freeze.update(tier="regular", max_input_tokens=6000)
+                (run.root / "freeze.json").write_text(json.dumps(freeze))
             return 0
+        @contextlib.contextmanager
+        def staged(folder, tier, limit):
+            """A run of these cases, frozen for Sonnet on the tier and within the limit, started by the
+            runner's `main` with one worker, so that the first review starts before the second."""
+            started.clear()
+            run.cases.clear()
+            run.stop.clear()
+            self.frozen(folder, sonnet)
+            freeze = json.loads((folder / "freeze.json").read_text())
+            freeze.update(cases=len(cases), tier=tier, manifest_sha256=sha(json.dumps(cases)))
+            if limit is not None:
+                freeze["max_input_tokens"] = limit
+            (folder / "manifest.json").write_text(json.dumps(cases))
+            (folder / "freeze.json").write_text(json.dumps(freeze))
+            saved["freeze"] = freeze
+            with patch.object(run, "root", folder), patch.object(run, "signed_in") as login, patch.object(run, "fetch"), \
+                    patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)), \
+                    patch.object(run, "ThreadPoolExecutor", lambda max_workers: real_pool(max_workers=1)), \
+                    patch.object(run.procgroup, "exit_on_signals"), patch.object(run.procgroup, "run", side_effect=start), \
+                    patch.object(sys, "argv", ["run.py"]), contextlib.redirect_stdout(io.StringIO()) as out:
+                login.return_value = "Claude Code login (claude.ai)"
+                yield out, login
+            run.cases.clear()
+        given = ["claude", "claude-sonnet-5-5"]
         with tempfile.TemporaryDirectory() as tmp:
-            self.frozen(Path(tmp), sonnet)
-            frozen = json.loads((Path(tmp) / "freeze.json").read_text())
-            frozen.update(tier="mid", max_input_tokens=40000)
-            (Path(tmp) / "freeze.json").write_text(json.dumps(frozen))
-            with patch.object(run, "root", Path(tmp)), patch.object(run, "reviewer", sonnet), \
-                    patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
-                    patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)), \
-                    patch.object(run.procgroup, "run", side_effect=start), contextlib.redirect_stdout(io.StringIO()) as out:
-                run.review(0)
-            # The tier and the checkout, then the reviewer this run was frozen for and the limit with it.
-            self.assertEqual(started[0][3:5], ["mid", started[0][4]])
-            self.assertEqual(started[0][5:], ["claude", "claude-sonnet-5-5", "40000"])
-            self.assertTrue(out.getvalue().strip().endswith(" mid within 40000 tokens Claude Code claude-sonnet-5-5"), out.getvalue())
-            # A run that froze no limit gives its review the reviewer alone.
-            frozen.pop("max_input_tokens")
-            (Path(tmp) / "freeze.json").write_text(json.dumps(frozen))
-            with patch.object(run, "root", Path(tmp)), patch.object(run, "reviewer", sonnet), \
-                    patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
-                    patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)), \
-                    patch.object(run.procgroup, "run", side_effect=start), contextlib.redirect_stdout(io.StringIO()) as out:
-                run.review(0)
-            self.assertEqual(started[1][5:], ["claude", "claude-sonnet-5-5"])
-            self.assertEqual(len(started[1]), 7)
-            self.assertTrue(out.getvalue().strip().endswith(" mid Claude Code claude-sonnet-5-5"), out.getvalue())
+            folder = Path(tmp)
+            # The tier and the checkout, then the reviewer this run was frozen for, the limit with it
+            # and `frozen`. The freeze was edited to another tier and another limit after the first review
+            # started: the second is given the ones the runner read at startup.
+            with staged(folder, "mid", 40000) as (out, login):
+                run.main()
+            self.assertEqual([command[2:4] for command in started], [["0", "mid"], ["1", "mid"]])
+            self.assertEqual([command[5:] for command in started], [given + ["40000", "frozen"]] * 2)
+            self.assertEqual([len(command) for command in started], [9, 9])
+            first, second = (sha(f"head {number}")[:8] for number in (1, 2))
+            self.assertEqual(out.getvalue().splitlines(), [
+                f"[1/2] ai-code-review-evaluation_octo-cat__PR1__20260101_1-{first} mid within 40000 tokens Claude Code claude-sonnet-5-5",
+                f"[2/2] ai-code-review-evaluation_octo-cat__PR1__20260101_2-{second} mid within 40000 tokens Claude Code claude-sonnet-5-5"])
+            login.assert_called_once()
+            # The file is as the edit left it: the runner rewrote nothing.
+            self.assertEqual(json.loads((folder / "freeze.json").read_text()),
+                             dict(saved["freeze"], tier="regular", max_input_tokens=6000))
+            # A run that froze no limit gives each review `none` in its place.
+            with staged(folder, "mid", None) as (out, login):
+                run.main()
+            self.assertEqual([command[5:] for command in started], [given + ["none", "frozen"]] * 2)
+            self.assertEqual([len(command) for command in started], [9, 9])
+            self.assertEqual([line.split(" ", 2)[2] for line in out.getvalue().splitlines()],
+                             [f"mid Claude Code claude-sonnet-5-5"] * 2)
+            # A freeze that names no tier or prompt limit a review can run within ends the run in one
+            # sentence that names the file, before the provider is asked for its login. The starts
+            # above left their lock file in the run; a refused one takes none.
+            (folder / "review.lock").unlink()
+            for tier, limit in (("huge", None), (None, 40000), ("regular", 0), ("regular", -1), ("regular", "40000"),
+                                ("mid", True), ("regular", 6000.5)):
+                with self.subTest(tier=tier, limit=limit):
+                    with staged(folder, tier, limit) as (out, login), self.assertRaises(SystemExit) as stopped:
+                        run.main()
+                    self.assertEqual(stopped.exception.code, "freeze.json in this run names a tier or a prompt limit no review "
+                                                             "can run within. Prepare a new run directory.")
+                    login.assert_not_called()
+                    self.assertEqual(started, [])
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertFalse((folder / "review.lock").exists())
 
     def test_a_frozen_case_reviewed_by_the_staged_review_is_read_by_the_export(self):
         # The ReviewBench review this rig stages, run from a frozen run with a case of this rig's
@@ -1110,7 +1249,7 @@ class Runner(unittest.TestCase):
             # still names the frozen reviewer: the runner refuses a corrected reviewer.json before any
             # review, and the model is corrected by preparing a new run directory.
             (run / "outcome.json").write_text(json.dumps({"state": "error", "error": "model not found"}))
-            failed = review("claude", "claude-sonnet-5-5")
+            failed = review("claude", "claude-sonnet-5-5", "none", "frozen")
             self.assertEqual((failed.returncode, failed.stdout), (2, ""), failed.stderr)
             self.assertIn(f"{export.key_of(case)} regular: error: model not found", failed.stderr)
             self.assertFalse(bound.exists())
@@ -1129,9 +1268,10 @@ class Runner(unittest.TestCase):
                              "claude-opus-4-5. Prepare a new run directory for another reviewer.")
             (run / "reviewer.json").write_text(json.dumps(sonnet))
             (run / "outcome.json").write_text(json.dumps({"state": "reviewed"}))
-            done = review("claude", "claude-sonnet-5-5")
+            done = review("claude", "claude-sonnet-5-5", "none", "frozen")
             self.assertEqual((done.returncode, done.stdout.strip()), (0, f"{export.key_of(case)} regular: reviewed, 1 findings"), done.stderr)
-            self.assertEqual(json.loads((run / review_output.BOUND).read_text()), sonnet)
+            # The tie says the limit the runner gave the review: none.
+            self.assertEqual(json.loads((run / review_output.BOUND).read_text()), dict(sonnet, limit=None))
             published = {FORK: {"pr_title": "A pull request", "original_url": None, "source_repo": "cat", "golden_comments": [],
                                 "golden_source_file": "one.json", "az_comment": None}}
             tool, data, states = export.benchmark_data(run, published, export.golden_urls(run), "regular", "claude-sonnet-5-5")
