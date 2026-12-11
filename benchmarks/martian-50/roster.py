@@ -239,13 +239,16 @@ FREEZE_LOCK = "freeze.lock"
 REPORT_GEN_RE = re.compile(r"^Report generation: `([0-9a-f]{64})`$", re.M)
 
 
+RESERVED_JUDGE_NAMES = frozenset({".", "..", "benchmark_data.json"})
+
+
 def valid_judge_id(model):
     """Whether `model` is a plain model ID whose normalized results folder is a safe, non-hidden
-    directory name (never `.`, `..`, or dot-prefixed)."""
+    directory name (never `.`, `..`, dot-prefixed, or reserved export filenames like `benchmark_data.json`)."""
     if not isinstance(model, str) or not re.fullmatch(r"[\w.\-\[\]/]+", model):
         return False
     name = model.replace("/", "_")
-    return bool(name) and name not in (".", "..") and not name.startswith(".")
+    return bool(name) and name.lower() not in RESERVED_JUDGE_NAMES and not name.startswith(".")
 
 
 def judge_names(models):

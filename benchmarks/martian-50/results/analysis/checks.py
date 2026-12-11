@@ -79,9 +79,13 @@ def parse_labeled_args(argv, defaults=None, kind="label"):
     return pairs
 
 
+RESERVED_JUDGE_NAMES = frozenset({".", "..", "benchmark_data.json"})
+
+
 def validate_judge_name(judge):
     """Refuse reserved, hidden or path-traversing MARTIAN_JUDGE folder names."""
-    if not isinstance(judge, str) or not re.fullmatch(r"[\w.\-\[\]]+", judge) or judge in (".", "..") or judge.startswith("."):
+    if (not isinstance(judge, str) or not re.fullmatch(r"[\w.\-\[\]]+", judge)
+            or judge.lower() in RESERVED_JUDGE_NAMES or judge.startswith(".")):
         raise SystemExit(f"invalid MARTIAN_JUDGE folder name {judge!r}: cannot be hidden, reserved or contain path separators")
     return judge
 
@@ -110,9 +114,42 @@ def reviews_digest_of(run, tier, manifest_cases):
     return hashlib.sha256("\n".join(rows).encode()).hexdigest()
 
 
+def _parse_verified_golden(run, folder, *, export=None, freeze=None):
+    """Read `golden.json` bytes once when present, verify against `freeze.json` and `export.json`
+    `golden_sha256` digests whenever recorded, and return `{index: golden_url}` (or None when absent)."""
+    run = Path(run)
+    golden_path = run / "golden.json"
+    if not golden_path.exists():
+        if (isinstance(freeze, dict) and freeze.get("golden_sha256") is not None) or (
+                isinstance(export, dict) and export.get("golden_sha256") is not None):
+            raise SystemExit(f"{folder}: golden.json is missing while golden_sha256 is recorded")
+        return None
+    golden_bytes = golden_path.read_bytes()
+    golden_sha = hashlib.sha256(golden_bytes).hexdigest()
+    if isinstance(freeze, dict) and freeze.get("golden_sha256") is not None:
+        if freeze.get("golden_sha256") != golden_sha:
+            raise SystemExit(f"{folder}: golden.json does not match freeze.json's golden_sha256")
+    if isinstance(export, dict):
+        exp_gsha = export.get("golden_sha256")
+        if exp_gsha is not None and exp_gsha != golden_sha:
+            raise SystemExit(f"{folder}: golden.json does not match export.json's golden_sha256; run export.py again")
+        if isinstance(freeze, dict) and freeze.get("golden_sha256") is not None and exp_gsha != freeze.get("golden_sha256"):
+            raise SystemExit(f"{folder}: export.json's golden_sha256 does not match freeze.json's; run export.py again")
+    rows = json.loads(golden_bytes)
+    return {row["index"]: row["golden_url"] for row in rows}
+
+
+def case_url(case, golden_urls=None):
+    """Export/judgment key URL for `case`: its frozen `golden_url` from `golden.json` when available
+    (preserving mixed-case repository names and optional trailing slashes), else canonical GitHub URL."""
+    if golden_urls is not None and "index" in case and case["index"] in golden_urls:
+        return golden_urls[case["index"]]
+    return f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
+
+
 def _parse_verified_manifest(run, folder, *, export=None, freeze=None):
-    """Read `manifest.json` bytes once, verify against `freeze.json` and `export.json` `manifest_sha256`
-    digests whenever present, and return `(cases, roster)` parsed from those exact verified bytes."""
+    """Read `manifest.json` (and `golden.json` when present) bytes once, verify against `freeze.json`
+    and `export.json` digests whenever present, and return `(cases, roster, golden_urls)`."""
     run = Path(run)
     manifest_bytes = (run / "manifest.json").read_bytes()
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
@@ -127,30 +164,31 @@ def _parse_verified_manifest(run, folder, *, export=None, freeze=None):
             raise SystemExit(f"{folder}: manifest.json does not match export.json's manifest_sha256; run export.py again")
         if isinstance(freeze, dict) and freeze.get("manifest_sha256") is not None and exp_msha != freeze.get("manifest_sha256"):
             raise SystemExit(f"{folder}: export.json's manifest_sha256 does not match freeze.json's; run export.py again")
+    golden_urls = _parse_verified_golden(run, folder, export=export, freeze=freeze)
     cases = json.loads(manifest_bytes)
     roster = {}
     for case in cases:
-        url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
+        url = case_url(case, golden_urls)
         if not case.get("base") or not case.get("head"):
             raise SystemExit(f"{folder}: manifest.json records no base or head revision for {url}")
         roster[url] = (case["base"], case["head"])
     if not roster:
         raise SystemExit(f"{folder}: manifest.json holds no cases")
-    return cases, roster
+    return cases, roster, golden_urls
 
 
 def roster_of(run, folder):
     """Each case's verified frozen `(base, head)` revisions by pull request URL, from `manifest.json`
-    checked against `freeze.json` and `export.json` digests under shared `results.lock`."""
+    (keyed by verified `golden.json` URLs when present) under shared `results.lock`."""
     run = Path(run)
     with shared_lock(run / RESULTS_LOCK):
         export = json.loads((run / "export.json").read_text()) if (run / "export.json").exists() else None
         freeze = json.loads((run / "freeze.json").read_text()) if (run / "freeze.json").exists() else None
-        _, roster = _parse_verified_manifest(run, folder, export=export, freeze=freeze)
+        _, roster, _ = _parse_verified_manifest(run, folder, export=export, freeze=freeze)
         return roster
 
 
-def verify_export_reviews(run, folder, export, manifest_cases, bd=None):
+def verify_export_reviews(run, folder, export, manifest_cases, bd=None, golden_urls=None):
     """Recheck `export.json` against the run's live findings on disk so an export made before a run
     was resumed (e.g. a partial export later completed with a newly published review) is refused."""
     run = Path(run)
@@ -185,7 +223,7 @@ def verify_export_reviews(run, folder, export, manifest_cases, bd=None):
                 raise SystemExit(f"{folder}: findings file for exported case {key} is missing; "
                                  "run export.py again before analysing")
             if isinstance(bd, dict) and tool is not None:
-                entry = bd.get(f"https://github.com/{case['nwo']}/pull/{case['pr_number']}")
+                entry = bd.get(case_url(case, golden_urls))
                 if entry is not None and any(rev.get("review_comments") for rev in entry.get("reviews", []) if rev.get("tool") == tool):
                     raise SystemExit(f"{folder}: findings file for exported case {key} is missing; "
                                      "run export.py again before analysing")
@@ -197,7 +235,7 @@ def verify_export_reviews(run, folder, export, manifest_cases, bd=None):
             raise SystemExit(f"{folder}: findings for {key} changed since export.json was written; "
                              "run export.py and judge the current export before analysing")
         if isinstance(bd, dict) and tool is not None:
-            url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
+            url = case_url(case, golden_urls)
             entry = bd.get(url)
             if entry is not None:
                 exported_comments = [cm for rev in entry.get("reviews", []) if rev.get("tool") == tool
@@ -416,7 +454,7 @@ def verify_matching_provenance(entries):
                              "cannot be pooled in one comparison")
 
 
-def verify_judgments(run, folder, judge, export, evaluations, roster, *, require_claude=False, manifest_cases=None, freeze=None):
+def verify_judgments(run, folder, judge, export, evaluations, roster, *, require_claude=False, manifest_cases=None, freeze=None, golden_urls=None):
     """Verify judgment provenance and full non-skipped roster coverage against the current export:
     - `benchmark_data.json` matches `export.json`'s `data_sha256` and covers `roster`
     - judge provider/endpoint provenance matches `judge` (and Claude Code when `require_claude=True`)
@@ -437,10 +475,10 @@ def verify_judgments(run, folder, judge, export, evaluations, roster, *, require
         raise SystemExit(f"{folder}: benchmark_data.json covers {len(bd)} cases where manifest.json froze {len(roster)}; "
                          "run export.py again")
     if manifest_cases is None:
-        manifest_cases, verified_roster = _parse_verified_manifest(run, folder, export=export, freeze=freeze)
+        manifest_cases, verified_roster, golden_urls = _parse_verified_manifest(run, folder, export=export, freeze=freeze)
         if verified_roster != roster:
             raise SystemExit(f"{folder}: manifest.json changed while verifying judgments")
-    verify_export_reviews(run, folder, export, manifest_cases, bd=bd)
+    verify_export_reviews(run, folder, export, manifest_cases, bd=bd, golden_urls=golden_urls)
     benchmark = verify_benchmark_digests(run, folder, export, freeze=freeze)
     provenance = _judge_provenance(run, folder, judge, tool, require_claude=require_claude)
     judge_dir = run / f"scoring/results/{judge}"
@@ -503,7 +541,7 @@ def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=F
                                  "judge it with own_judge.py")
         export = json.loads((run / "export.json").read_text())
         freeze = json.loads((run / "freeze.json").read_text()) if (run / "freeze.json").exists() else None
-        manifest_cases, verified_roster = _parse_verified_manifest(run, folder, export=export, freeze=freeze)
+        manifest_cases, verified_roster, golden_urls = _parse_verified_manifest(run, folder, export=export, freeze=freeze)
         if roster is not None and verified_roster != roster:
             raise SystemExit(f"{folder}: manifest.json changed while loading judgments")
         if load_own_report and own.get("tool") != export["tool"]:
@@ -512,7 +550,7 @@ def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=F
         evaluations = json.loads((judge_dir / "evaluations.json").read_text())
         bd, provenance, benchmark = verify_judgments(
             run, folder, judge, export, evaluations, verified_roster,
-            require_claude=require_claude, manifest_cases=manifest_cases, freeze=freeze,
+            require_claude=require_claude, manifest_cases=manifest_cases, freeze=freeze, golden_urls=golden_urls,
         )
         if load_own_report and (own.get("judge") or {}).get("model") != provenance[1]:
             raise SystemExit(f"{folder}: own-results.json records judge model {(own.get('judge') or {}).get('model')!r}, "
@@ -520,7 +558,7 @@ def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=F
         return {
             "export": export, "evaluations": evaluations, "benchmark_data": bd,
             "provenance": provenance, "own": own, "revisions": verified_roster,
-            "manifest": manifest_cases, "benchmark": benchmark,
+            "manifest": manifest_cases, "benchmark": benchmark, "golden_urls": golden_urls,
         }
 
 

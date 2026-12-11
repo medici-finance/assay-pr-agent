@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 
 from by_pr import by_pull_request
-from checks import (format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, reviewer_of, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
+from checks import (case_url, format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, reviewer_of, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 JUDGE = validate_judge_name(os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5"))
@@ -51,7 +51,7 @@ def load(folder):
     run = BASE / folder
     snap = load_verified_judgments(run, folder, JUDGE, require_claude=True)
     export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
-    frozen_revs, manifest, benchmark = snap["revisions"], snap["manifest"], snap["benchmark"]
+    frozen_revs, manifest, benchmark, golden_urls = snap["revisions"], snap["manifest"], snap["benchmark"], snap["golden_urls"]
     tier = export.get("tier") or TIER
     tool = export["tool"]
     # The benchmark's own golden comments, as the run's reports read their categories: a copy in the
@@ -74,7 +74,7 @@ def load(folder):
                     "fp": r["fp"], "candidates": r["total_candidates"]}
     receipts, keys = {}, {}
     for case in manifest:
-        url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
+        url = case_url(case, golden_urls)
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
         keys[url] = key
         receipts[key] = json.loads((run / tier / "receipts" / f"{key}.json").read_text())
@@ -162,28 +162,57 @@ def named(run):
 
 def against(index):
     """The line under a comparison where its baseline is not the regular tier at the configuration's own
-    prompt limit, and None where it is: then the tier alone differs, and the headings say so. The line
-    names the tier and the limit of each and which of them differ. Where both differ, no regular-tier
-    run at this configuration's limit was named, the baseline is the first configuration, and the
-    comparison does not tell the tier's change from the limit's: said here, where it is read."""
+    prompt limit under the same recorded Assay revision, and None where it is: then the tier alone
+    differs, and the headings say so. The line names the tier and the limit of each and which of them
+    differ — and whenever the recorded Assay revisions differ or are not recorded for every run, says so
+    alongside the score deltas rather than attributing the change to the prompt limit or tier alone."""
     bi = baseline(index)
     (limit, tier), (base_limit, base_tier) = FROZE[index], FROZE[bi]
-    if (base_limit, base_tier) == (limit, "regular"):
-        return None
-    if tier == base_tier == "regular":
-        return f"   Both are the regular tier, at {sized(base_limit)} and at {sized(limit)}: the prompt limit alone differs."
+    runs = data[bi] + data[index]
+    revs = sorted(set().union(*(run["assay"] for run in runs)))
+    same_assay = len(revs) == 1 and all(run["assay"] for run in runs)
+    if same_assay:
+        if (base_limit, base_tier) == (limit, "regular"):
+            return None
+        if tier == base_tier == "regular":
+            return f"   Both are the regular tier, at {sized(base_limit)} and at {sized(limit)}: the prompt limit alone differs."
+        differs = [what for what, changed in (("the tier", tier != base_tier), ("the prompt limit", limit != base_limit)) if changed]
+        line = f"   The baseline is {named(data[bi][0])} and this configuration is {named(data[index][0])}: "
+        if not differs:
+            return line + "the two are of one tier and one prompt limit."
+        line += " and ".join(differs) + (" both differ" if len(differs) == 2 else " alone differs")
+        if len(differs) == 2:
+            return line + (", and are not told apart here. A regular-tier run at this configuration's limit, named among the "
+                           "configurations, is its baseline instead.")
+        return line + "."
     differs = [what for what, changed in (("the tier", tier != base_tier), ("the prompt limit", limit != base_limit)) if changed]
-    line = f"   The baseline is {named(data[bi][0])} and this configuration is {named(data[index][0])}: "
-    if not differs:
-        return line + "the two are of one tier and one prompt limit."
-    line += " and ".join(differs) + (" both differ" if len(differs) == 2 else " alone differs")
-    if len(differs) == 2:
-        return line + (", and are not told apart here. A regular-tier run at this configuration's limit, named among the "
-                       "configurations, is its baseline instead.")
-    return line + "."
+    if len(revs) > 1:
+        differs.append("the Assay revision")
+        if len(differs) == 1:
+            lead = f"   The baseline is {named(data[bi][0])} and this configuration is {named(data[index][0])}: the Assay revision alone differs."
+        else:
+            joined = ", ".join(differs[:-1]) + " and " + differs[-1]
+            if tier == base_tier == "regular" and limit != base_limit:
+                lead = f"   Both are the regular tier, at {sized(base_limit)} and at {sized(limit)}, but {joined} differ, and are not told apart here."
+            else:
+                lead = f"   The baseline is {named(data[bi][0])} and this configuration is {named(data[index][0])}: {joined} differ, and are not told apart here."
+                if tier != base_tier and limit != base_limit:
+                    lead += " A regular-tier run at this configuration's limit, named among the configurations, is its baseline instead."
+    else:
+        if tier == base_tier == "regular" and limit != base_limit:
+            lead = (f"   Both are the regular tier, at {sized(base_limit)} and at {sized(limit)}, but not every run records its "
+                    "Assay revision, so a reviewer change is not ruled out here.")
+        else:
+            what = (" and ".join(differs) + (" both differ" if len(differs) == 2 else " differs")
+                    if differs else "the two are of one tier and one prompt limit")
+            lead = (f"   The baseline is {named(data[bi][0])} and this configuration is {named(data[index][0])}: {what}, and "
+                    "not every run records its Assay revision, so a reviewer change is not ruled out here.")
+            if len(differs) == 2:
+                lead += " A regular-tier run at this configuration's limit, named among the configurations, is its baseline instead."
+    return lead + "\n" + pinned(runs, control=False)
 
 
-def pinned(runs):
+def pinned(runs, *, control=True):
     """The line saying which Assay revisions the runs of a comparison were reviewed under, as their
     exports and receipts record them. A prompt's wording can change between two revisions where its
     size and coverage do not, so where the runs share none, the alike cases do not hold the prompt
@@ -199,7 +228,10 @@ def pinned(runs):
     if nowhere:
         line += "; none is recorded for " + ", ".join(nowhere)
     if len(revisions) > 1:
-        line += ". A prompt's wording can differ between two revisions where its size and coverage match, so the alike cases below do not hold the prompt still"
+        if control:
+            line += ". A prompt's wording can differ between two revisions where its size and coverage match, so the alike cases below do not hold the prompt still"
+        else:
+            line += ". A reviewer change between revisions can also account for differences between these configurations"
     return line + "."
 
 

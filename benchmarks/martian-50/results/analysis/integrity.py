@@ -25,11 +25,12 @@ with shared_lock(run / RESULTS_LOCK):
     data = json.loads(bd_bytes)
     if (run / "manifest.json").exists():
         freeze = json.loads((run / "freeze.json").read_text()) if (run / "freeze.json").exists() else None
-        manifest_cases, _ = _parse_verified_manifest(run, str(run), export=export, freeze=freeze)
-        verify_export_reviews(run, str(run), export, manifest_cases, bd=data)
+        manifest_cases, _, golden_urls = _parse_verified_manifest(run, str(run), export=export, freeze=freeze)
+        verify_export_reviews(run, str(run), export, manifest_cases, bd=data, golden_urls=golden_urls)
 tier = export.get("tier") or os.environ.get("MARTIAN_TIER", "regular")
 recs = [json.loads(p.read_text()) for p in sorted((run / tier / "receipts").glob("*.json"))]
-if not recs:
+reviewed = export.get("reviewed")
+if not recs and (type(reviewed) is not int or reviewed != 0):
     sys.exit(f"no receipts on the {tier} tier in {run}; the tier is read from the export, and from MARTIAN_TIER where it records none")
 
 

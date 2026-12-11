@@ -16,7 +16,7 @@ from pathlib import Path
 import sys
 
 from by_pr import by_pull_request
-from checks import (load_verified_judgments, named_paths, parse_labeled_args, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
+from checks import (case_url, load_verified_judgments, named_paths, parse_labeled_args, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 RUNS = parse_labeled_args(
@@ -61,7 +61,9 @@ def judged(folder):
     run = BASE / folder
     snap = load_verified_judgments(run, folder, JUDGE, require_claude=False)
     export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
-    revisions, benchmark = snap["revisions"], snap["benchmark"]
+    revisions, manifest, benchmark, golden_urls = snap["revisions"], snap["manifest"], snap["benchmark"], snap["golden_urls"]
+    url_to_key = {case_url(case, golden_urls): f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}.json"
+                  for case in manifest}
     tool = export["tool"]
     cats = categories(folder)
     strict = lambda item: cats.get(item["golden_comment"], item.get("category")) in STRICT
@@ -75,12 +77,12 @@ def judged(folder):
         pull_requests.add(url)
         hit |= {(url, t["golden_comment"]) for t in row["true_positives"] if strict(t)}
         missed |= {(url, f["golden_comment"]) for f in row["false_negatives"] if strict(f)}
-    return pull_requests, hit, missed, provenance, revisions, benchmark
+    return pull_requests, hit, missed, provenance, revisions, benchmark, url_to_key
 
 
 def counted(runs, name):
     """How many of each kind a run judged, as its refusal names them."""
-    pull_requests, hit, missed, _, _, _ = runs[name]
+    pull_requests, hit, missed, _, _, _, _ = runs[name]
     comments = len(hit | missed)
     return (f"judged {len(pull_requests)} pull request{'s' if len(pull_requests) != 1 else ''} and {comments} strict golden "
             f"comment{'s' if comments != 1 else ''}")
@@ -100,7 +102,7 @@ for label in labels[1:]:
                  "revisions can be compared.")
 verify_matching_provenance([(label, judgments[label][3]) for label in labels])
 for label in labels[1:]:
-    pull_requests, hit, missed, _, _, _ = judgments[label]
+    pull_requests, hit, missed, _, _, _, _ = judgments[label]
     if pull_requests != judgments[labels[0]][0] or hit | missed != judgments[labels[0]][1] | judgments[labels[0]][2]:
         sys.exit(f"{label}: its judge {counted(judgments, label)} where {labels[0]}'s {counted(judgments, labels[0])}. A hit in a "
                  "pull request one run never judged would count as the other's alone. Nothing is compared.")
@@ -133,14 +135,13 @@ left_out = {label: {key: set(row.get("degraded") or []) for key, row in rec[labe
 named = every = some = 0
 examples = []
 for (url, text) in sorted(never):
-    nwo_pr = url.split("github.com/")[1]
-    key_prefix = nwo_pr.replace("/pull/", "_").replace("/", "_")
+    nwo_pr = url.split("github.com/")[1].rstrip("/")
     paths = named_paths(text)
     if not paths:
         continue
     named += 1
     omitted_by_label = {
-        label: [f for key, files in left_out[label].items() if key.startswith(key_prefix + "-") for f in files]
+        label: list(left_out[label].get(judgments[label][6].get(url, ""), ()))
         for label in labels
     }
     left = [label for label in labels if any(same_path(p, f) for p in paths for f in omitted_by_label[label])]

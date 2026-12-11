@@ -27,7 +27,8 @@ from types import SimpleNamespace
 
 from roster import OWN_JUDGES, check_freeze, judge_names
 from score import (SAVED, candidates, candidate_digests, check_current_export, checked_export, copy_golden, forget_stale,
-                   holding, link_report_pair, load_scorer, publish, publish_pair, publishing, report_generation, saved_digests,
+                   holding, judged_digests, link_report_pair, load_scorer, publish, publish_pair, publishing, report_generation,
+                   saved_digests,
                    scopes, shared_publishing, stale_cases, summarise)
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
@@ -102,7 +103,7 @@ def judge(run, martian, model, tool, data, args, exported=None):
     """Group and judge the export's comments with the CLI in place of the endpoint, in the judge's
     own folder, from its provenance check to its last write. What the steps left is read under the
     judge's lock and returned: the report is built from that, not from a later read of the folder."""
-    folder = run / "scoring/results" / model.replace("/", "_")
+    folder = run / "scoring/results" / judge_names([model])[0]
     folder.mkdir(parents=True, exist_ok=True)
     # One command at a time scores a judge in a run (`score.holding`), from its check of the folder to
     # it: two would each pass the check on a folder that held nothing saved, and would then write over
@@ -150,7 +151,7 @@ def judge(run, martian, model, tool, data, args, exported=None):
         asyncio.run(dedup.main())
         asyncio.run(judge_comments.main())
         state = json.loads((folder / "evaluations.json").read_text())
-        publish(folder / "judged.json", json.dumps({url: fresh[url] for url, row in state.items() if tool in row}, indent=2) + "\n")
+        publish(folder / "judged.json", json.dumps(judged_digests(folder, fresh, tool), indent=2) + "\n")
         return state
 
 
@@ -223,7 +224,7 @@ def score(run, folder, model, tool, evaluations, frozen, alone, exported):
     results["report_generation"] = generation
     record = json.dumps(results, indent=1) + "\n"
     page = page + f"\nReport generation: `{generation}`\n"
-    with publishing(run):
+    with holding(folder, model), publishing(run):
         check_current_export(run, exported)
         publish_pair(folder, "own-results", record, page, generation)
         if alone:
@@ -266,10 +267,18 @@ def main():
     os.environ["MARTIAN_MODEL"] = args.model
     folder = run / "scoring/results" / folder_name
     if args.rescore:
-        evaluations = saved(folder, args.model, data, tool, run=run, exported=exported)
+        if not folder.exists():
+            sys.exit(f"this run holds no judgments of {args.model} to score; run own_judge.py without --rescore to judge it")
     else:
-        evaluations = judge(run, run / "martian", args.model, tool, data, args, exported=exported)
-    score(run, folder, args.model, tool, evaluations, frozen, one_judge(freeze), exported)
+        folder.mkdir(parents=True, exist_ok=True)
+    # Hold the judge lock continuously from reading/judging through report publication (always before
+    # `results.lock`), so a paused `--rescore` cannot overwrite a fuller report for the same export.
+    with holding(folder, args.model):
+        if args.rescore:
+            evaluations = saved(folder, args.model, data, tool, run=run, exported=exported)
+        else:
+            evaluations = judge(run, run / "martian", args.model, tool, data, args, exported=exported)
+        score(run, folder, args.model, tool, evaluations, frozen, one_judge(freeze), exported)
 
 
 if __name__ == "__main__":

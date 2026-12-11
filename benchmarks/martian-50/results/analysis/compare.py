@@ -21,7 +21,7 @@ import statistics
 from collections import Counter
 from pathlib import Path
 
-from checks import (load_verified_judgments, parse_labeled_args, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
+from checks import (case_url, load_verified_judgments, parse_labeled_args, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 RUNS = parse_labeled_args(
@@ -49,13 +49,13 @@ def load(folder):
     run = BASE / folder
     snap = load_verified_judgments(run, folder, JUDGE, require_claude=True, load_own_report=True)
     export, evaluations, own, provenance = snap["export"], snap["evaluations"], snap["own"], snap["provenance"]
-    revisions, manifest, benchmark = snap["revisions"], snap["manifest"], snap["benchmark"]
+    revisions, manifest, benchmark, golden_urls = snap["revisions"], snap["manifest"], snap["benchmark"], snap["golden_urls"]
     tier = export.get("tier") or TIER
     tool = export["tool"]
     states, receipts = {}, {}
     for case in manifest:
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
-        url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
+        url = case_url(case, golden_urls)
         states[url] = export["cases_by_key"][key]["state"]
         receipts[url] = json.loads((run / tier / "receipts" / f"{key}.json").read_text())
     rows = {}
@@ -145,10 +145,16 @@ def unverified(label):
 
 def tier_of(label):
     e = data[label]["export"]
-    if "tier" in e:
-        limit = e.get("max_input_tokens")
-        return f"{e['tier']}" + (f" at {limit:,}" if limit else "")
-    return f"{TIER} at 6,000"
+    tier = e.get("tier") or TIER
+    limit = e.get("max_input_tokens")
+    if not limit:
+        limits = {r.get("base_input_tokens") or r.get("max_input_tokens") or r.get("prompt_limit")
+                  for r in data[label]["receipts"].values()}
+        if len(limits) == 1:
+            limit = next(iter(limits))
+    if limit:
+        return f"{tier} at {limit:,}"
+    return f"{TIER} at 6,000" if "tier" not in e else tier
 
 
 print(f"## A. Headline: same judge, same {len(states)} cases, same {len(universe[LABELS[0]])} golden comments")

@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 from export import golden_urls, reviews_digest, tool_of
 from roster import (REPORTS as REPORTS, check_freeze, frozen_json, judge_names, link_report_pair as link_report_pair, publish as publish, publish_pair, publishing, read_report_pair as read_report_pair, report_generation, shared_publishing, verify_report_pair as verify_report_pair)
 
@@ -197,23 +198,47 @@ def copy_golden(martian, run):
                  f"from the benchmark.")
 
 
+_HELD_LOCKS = threading.local()
+
+
 @contextlib.contextmanager
 def holding(folder, model):
-    """Hold the judge's lock in a run, from the check of who made its saved judgments to the last read
-    or write of them. Two commands scoring one judge would each pass the check on a folder that held
-    nothing saved, and the endpoint recorded last would then name judgments the other made; and a
-    report read after the lock is given up may read judgments that a second command made for another
-    export. A second command is refused rather than made to wait: the rig scores its judges one after
-    another, so one is a mistake for the operator to see. The lock's open file is yielded, to be given
-    to a step's process (`pass_fds` in `judge`): a lock is held by an open file, which the step then
-    shares, so a step that outlives this command holds the lock until it stops, and no second command
-    writes beside it."""
-    with (folder / LOCK).open("a") as lock:
+    """Hold the judge's lock in a run, from the check of who made its saved judgments through report
+    publication. Re-entrant on the same thread for the same lock path so `main()` can hold the lock
+    continuously across `judge()`/`rescored()`/`saved()` and report publication while another thread
+    or process is still refused immediately with `BlockingIOError`. The lock's open file is yielded
+    for `pass_fds` so a step that outlives this command keeps the lock until it stops."""
+    held = getattr(_HELD_LOCKS, "locks", None)
+    if held is None:
+        held = _HELD_LOCKS.locks = {}
+    key = (Path(folder) / LOCK).resolve()
+    existing = held.get(key)
+    if existing is not None:
+        yield existing
+        return
+    with (Path(folder) / LOCK).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit(f"another command is scoring {model} in this run; wait for it to end and run this again.")
-        yield lock
+        held[key] = lock
+        try:
+            yield lock
+        finally:
+            held.pop(key, None)
+
+
+def judged_digests(folder, fresh, tool):
+    """Candidate digests for every case with saved evaluations or saved deduplication groups for
+    `tool`, so a retry after deduplication succeeds but judging omits a case keeps its valid groups."""
+    kept = set()
+    for filename in SAVED:
+        path = Path(folder) / filename
+        if not path.exists():
+            continue
+        saved = json.loads(path.read_text())
+        kept.update(url for url, row in saved.items() if isinstance(row, dict) and tool in row and url in fresh)
+    return {url: fresh[url] for url in sorted(kept)}
 
 
 def check_current_export(run, exported):
@@ -292,7 +317,7 @@ def judge(run, martian, model, tool, data, exported=None):
                 subprocess.run([str(python), "-m", step, "--tool", tool], cwd=run / "scoring", env=judge_env(model),
                                stdout=log, stderr=subprocess.STDOUT, check=True, pass_fds=(lock.fileno(),))
         state = json.loads((folder / "evaluations.json").read_text())
-        publish(folder / "judged.json", json.dumps({url: fresh[url] for url, row in state.items() if tool in row}, indent=2) + "\n")
+        publish(folder / "judged.json", json.dumps(judged_digests(folder, fresh, tool), indent=2) + "\n")
         return state, {"model": model, "base_url": base}
 
 
@@ -464,26 +489,40 @@ def main():
     # Each judge's judgments are read under the judge's lock, and the report is built from what was
     # read: a command judging the same judge cannot put its judgments, made for another export, under
     # this export's counts.
-    states = {}
-    for model, name in zip(models, names):
-        if args.rescore:
-            # Saved judgments are reused unread. One made for another export of its case would be scored
-            # beside the export's counts, and our own judge's under an endpoint judge's name.
-            states[name] = rescored(run / "scoring/results" / name, model, data, tool, run=run, exported=exported)
-        else:
-            states[name] = judge(run, martian, model, tool, data, exported=exported)
-    results = results_for(run, martian, tool, models, exported, states)
-    # Both files share a deterministic generation ID and are switched together through one atomic
-    # generation symlink under the run's publication lock, so an interruption or concurrent reader
-    # never sees a new results.json paired with a previous results.md.
-    page = markdown(results)
-    generation = report_generation(results, page)
-    results["report_generation"] = generation
-    record = json.dumps(results, indent=1) + "\n"
-    page = page + f"\nReport generation: `{generation}`\n"
-    with publishing(run):
-        check_current_export(run, exported)
-        publish_pair(run, "results", record, page, generation)
+    # Acquire judge lock(s) in sorted folder-name order and hold them continuously through report
+    # publication (always before `results.lock`), so a paused `--rescore` cannot overwrite a fuller
+    # report published by a concurrent judging run for the same export.
+    with contextlib.ExitStack() as locks:
+        for name, model in sorted(zip(names, models)):
+            folder = run / "scoring/results" / name
+            if not args.rescore:
+                folder.mkdir(parents=True, exist_ok=True)
+            if folder.exists():
+                locks.enter_context(holding(folder, model))
+        states = {}
+        for model, name in zip(models, names):
+            if args.rescore:
+                # Saved judgments are reused unread. One made for another export of its case would be scored
+                # beside the export's counts, and our own judge's under an endpoint judge's name.
+                states[name] = rescored(run / "scoring/results" / name, model, data, tool, run=run, exported=exported)
+            else:
+                states[name] = judge(run, martian, model, tool, data, exported=exported)
+        results = results_for(run, martian, tool, models, exported, states)
+        # Both files share a deterministic generation ID and are switched together through one atomic
+        # generation symlink under the run's publication lock, so an interruption or concurrent reader
+        # never sees a new results.json paired with a previous results.md.
+        page = markdown(results)
+        generation = report_generation(results, page)
+        results["report_generation"] = generation
+        record = json.dumps(results, indent=1) + "\n"
+        page = page + f"\nReport generation: `{generation}`\n"
+        with publishing(run):
+            check_current_export(run, exported)
+            for model, name in zip(models, names):
+                if states.get(name) is None and (run / "scoring/results" / name / "evaluations.json").exists():
+                    sys.exit(f"{model}'s saved judgments appeared while scoring this run; the report was not replaced. "
+                             "Run score.py again.")
+            publish_pair(run, "results", record, page, generation)
     print(page)
 
 
