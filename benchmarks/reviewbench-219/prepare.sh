@@ -14,6 +14,8 @@ provider=codex
 model=gpt-6.2-sol
 model_given=0
 limit=
+# Whether --max-input-tokens was given: an empty value is one to refuse, not the absence of one.
+limit_given=0
 # The pin options move to the end of the arguments, in order, for the pin script to parse.
 seen=0
 count=$#
@@ -21,7 +23,7 @@ while [ $seen -lt $count ]; do
     case $1 in
         --provider) provider=$2 ;;
         --model) model=$2; model_given=1 ;;
-        --max-input-tokens) limit=$2 ;;
+        --max-input-tokens) limit=$2; limit_given=1 ;;
         --tag|--from-pin) set -- "$@" "$1" "$2" ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -42,17 +44,22 @@ except ValueError as error:
     sys.exit(error)
 INNER_PY
 )
-# The limit is checked before the run directory is created, as the reviewer is.
-frozen=$(python3 - "$rig/review_output.py" "$limit" <<'INNER_PY'
+# The limit is checked before the run directory is created, as the reviewer is. One given empty, as a
+# wrapper passes for a variable that is not set, is refused as any other that is not a number of tokens.
+if [ "$limit_given" -eq 1 ]; then
+    frozen=$(python3 - "$rig/review_output.py" "$limit" <<'INNER_PY'
 import json, sys
 sys.path.insert(0, sys.argv[1].rsplit("/", 1)[0])
 import review_output
 try:
-    print(json.dumps(review_output.frozen_limit(sys.argv[2])) if sys.argv[2] else "")
+    print(json.dumps(review_output.frozen_limit(sys.argv[2])))
 except ValueError as error:
     sys.exit(error)
 INNER_PY
 )
+else
+    frozen=
+fi
 mkdir "$target"
 work=$(CDPATH='' cd -- "$target" && pwd)
 commit=$(python3 "$rig/../assay_pin.py" "$repo" 14d0db62bfb9a418f8ce411446f2f3b769ff63ac "$work/assay-pin.json" "$@")

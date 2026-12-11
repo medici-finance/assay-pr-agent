@@ -901,6 +901,12 @@ class ReviewerConfiguration(unittest.TestCase):
                 (["--max-input-tokens", "40,000"], 1, "a prompt limit is a whole number of tokens, one at the least"),
                 (["--max-input-tokens", "٤٠٠٠٠"], 1, "a prompt limit is a whole number of tokens, one at the least"),
                 (["--max-input-tokens", "40000.0"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                # A wrapper that passes an unset budget variable gives an empty value: refused as any
+                # other that is not a number of tokens, not read as the absence of one.
+                (["--max-input-tokens", ""], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", " "], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "40000", "--max-input-tokens", ""], 1,
+                 "a prompt limit is a whole number of tokens, one at the least"),
                 # The reviewer is checked first: a Claude run without a model is refused before its limit is read.
                 (["--max-input-tokens", "40000", "--provider", "claude"], 2, "supply --model with --provider claude")):
             with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as tmp:
@@ -1360,6 +1366,36 @@ class ReviewerConfiguration(unittest.TestCase):
                     self.assertRaises(ValueError) as refused:
                 review_output.review_setup(root, ["1", "mid", "/tmp/repo", "codex", "gpt-6.2-sol", "40000"])
             self.assertEqual(str(refused.exception), changed)
+            # A run that froze a prompt limit has a review started by hand run within it, given on its
+            # command line or not. One given that is not the frozen limit is refused before the provider
+            # is asked, as is a limit file that is not one; the reviewer is still checked before it.
+            (root / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("40000")) + "\n")
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
+                for by_hand in (["1", "mid", "/tmp/repo"], ["1", "regular", "/tmp/repo", "claude", "claude-sonnet-5-5"],
+                                ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", "40000"]):
+                    with self.subTest(arguments=by_hand):
+                        self.assertEqual(review_output.review_setup(root, by_hand),
+                                         (sonnet, {}, "Claude Code login (claude.ai)", by_hand[1], "/tmp/repo", 40000))
+            conflict = ("this run froze a prompt limit of 40000 tokens and the command line gives 20000, so its reviews "
+                        "would not all run within one limit. Start the review without a limit, or prepare a new run "
+                        "directory for another.")
+            with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", "20000"])
+            self.assertEqual(str(refused.exception), conflict)
+            asked.assert_not_called()
+            with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo", "codex", "gpt-6.2-sol", "20000"])
+            self.assertEqual(str(refused.exception), changed)
+            asked.assert_not_called()
+            for bad in ("", "40000", '{"max_input_tokens": "40000"}', '{"max_input_tokens": 0}'):
+                with self.subTest(bad=bad):
+                    (root / review_output.LIMIT).write_text(bad)
+                    with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                        review_output.review_setup(root, ["1", "mid", "/tmp/repo"])
+                    self.assertEqual(str(refused.exception),
+                                     "prompt-limit.json in this run is not a prompt limit. Fix it, or prepare a new run directory.")
+                    asked.assert_not_called()
+            (root / review_output.LIMIT).unlink()
             # Nothing is tied yet: the review ties its run after this, once the pinned package is checked.
             self.assertFalse((root / review_output.BOUND).exists())
             # The tie is created once, and a tied run is not scanned for receipts again.
@@ -2050,6 +2086,36 @@ class ReviewerConfiguration(unittest.TestCase):
             candidate = json.loads((run / "mid" / "findings" / (key + ".json")).read_text())
             self.assertEqual((candidate["agent"], candidate["findings"][0]["producer"]),
                              ("assay-mid-claude-sonnet-5-5", "assay-mid-claude-sonnet-5-5"))
+            # The run freezes a prompt limit: a review started by hand, with a case, a tier and a
+            # checkout only, runs within it. The same one given on the command line changes nothing.
+            (run / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("40000")) + "\n")
+            for chosen in ((), started, (*started, "40000")):
+                with self.subTest(chosen=chosen):
+                    before = set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json"))
+                    by_hand = subprocess.run([sys.executable, str(run / "review.py"), "0", "mid", str(repo), *chosen], cwd=tmp,
+                                             env={"PATH": f"{provider}:{git_directory}:/usr/bin:/bin", "HOME": tmp},
+                                             capture_output=True, text=True, timeout=120)
+                    self.assertEqual((by_hand.returncode, by_hand.stdout.strip()), (0, f"{key} mid: reviewed, 1 findings"),
+                                     by_hand.stderr)
+                    written = set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json"))
+                    self.assertEqual(len(written - before), 1)
+                    receipt = json.loads(next(iter(written - before)).read_text())
+                    self.assertEqual(receipt["argv"][-2:], ["--max-input-tokens", "40000"])
+            # Another limit on the command line is refused before the provider is asked for its login,
+            # and nothing is written.
+            conflict = ("this run froze a prompt limit of 40000 tokens and the command line gives 20000, so its reviews "
+                        "would not all run within one limit. Start the review without a limit, or prepare a new run "
+                        "directory for another.")
+            before = set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json"))
+            refused = review(False, repo, *started, "20000")
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()), (1, "", conflict))
+            # A limit file that is not one ends a review started by hand the same way.
+            (run / review_output.LIMIT).write_text("40000")
+            refused = review(False, repo)
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
+                             (1, "", "prompt-limit.json in this run is not a prompt limit. Fix it, or prepare a new run directory."))
+            self.assertEqual(set(attempts()) | set((run / "mid" / "attempts").glob("*/*.json")), before)
+            (run / review_output.LIMIT).unlink()
 
     def test_the_last_review_to_end_without_a_published_one_gives_an_empty_run_s_tie_back(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}

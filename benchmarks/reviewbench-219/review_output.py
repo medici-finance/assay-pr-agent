@@ -395,15 +395,18 @@ def signed_in(provider, env):
 
 # A review takes a case, a tier and a checkout. The runner of a run adds the reviewer that run read
 # at startup: the login is the provider CLI's own answer, asked by the review itself. A run that froze
-# a prompt limit has the runner pass that too, and the review runs within it in place of the limit the
-# pinned package would read from its own settings.
+# a prompt limit has every review of it run within that limit, in place of the one the pinned package
+# would read from its own settings: the runner passes it, and a review started by hand, as one on the
+# `mid` tier is, reads it where its command line does not carry it. A limit on the command line that is
+# not the frozen one is refused.
 USAGE = "usage: review.py INDEX TIER REPO [PROVIDER MODEL [MAX_INPUT_TOKENS]]"
 
 
 def review_setup(root, arguments):
     """Everything a review reads before any model work and before its run is tied to a reviewer:
-    its command line, its run's reviewer, its case, the provider's login, and the prompt limit the
-    runner passed or None, which leaves the review to the pinned package's own."""
+    its command line, its run's reviewer, its case, the prompt limit its run froze, and the provider's
+    login. The limit is the frozen one, the one the command line gives where the run froze none, or
+    None, which leaves the review to the pinned package's own."""
     if len(arguments) not in (3, 5, 6):
         raise ValueError(USAGE)
     index, tier, repo, *started = arguments
@@ -411,10 +414,10 @@ def review_setup(root, arguments):
         raise ValueError(USAGE)
     # A limit is a whole number of tokens, one at the least, as the pinned package takes it: the same
     # text the runner reads from the limit its run froze.
-    limit = None
+    given = None
     if len(started) == 3:
         try:
-            limit = int(limit_argument(started[2]))
+            given = int(limit_argument(started[2]))
         except ValueError:
             raise ValueError(USAGE) from None
     reviewer = load_reviewer(root)
@@ -435,6 +438,23 @@ def review_setup(root, arguments):
     if not 0 <= number < len(manifest):
         raise ValueError("case index outside frozen roster")
     case = manifest[number]
+    # A review runs within the prompt limit its run froze, started by the runner or by hand. The runner
+    # gives it the limit it read at startup, and one given that is not the frozen file's is refused, as
+    # the run's reviews would not all run within one limit. Where the run froze none, a limit on the
+    # command line is the one the review runs within: another rig's runner gives its reviews the limit
+    # its own record froze.
+    try:
+        frozen = load_limit(root)
+    except ValueError as error:
+        raise ValueError(f"{error}. Fix it, or prepare a new run directory.") from None
+    if frozen is None:
+        limit = given
+    elif given is None or given == int(frozen):
+        limit = int(frozen)
+    else:
+        raise ValueError(f"this run froze a prompt limit of {frozen} tokens and the command line gives {given}, so its "
+                         f"reviews would not all run within one limit. Start the review without a limit, or prepare a "
+                         f"new run directory for another.")
     login = signed_in(reviewer["provider"], kept_environment())
     if login is None:
         raise ValueError(f"{REVIEWERS[reviewer['provider']]} subscription login required.")
