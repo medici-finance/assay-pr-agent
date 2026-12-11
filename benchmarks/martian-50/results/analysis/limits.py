@@ -32,19 +32,26 @@ import sys
 from pathlib import Path
 
 from by_pr import by_pull_request
-from checks import named_paths, parse_labeled_args, roster_of, same_path, validate_judge_name, verify_judgments
+from checks import (format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, reviewer_of, roster_of, same_path, validate_judge_name, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 JUDGE = validate_judge_name(os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5"))
 TIER = os.environ.get("MARTIAN_TIER", "regular")
 REVIEWERS = ["Sonnet 5.5", "Opus", "Sol 6.2"]
+EXPECTED_REVIEWERS = [
+    ("claude", "claude-sonnet-5-5"),
+    ("claude", "opus"),
+    ("codex", "gpt-6.2-sol"),
+]
 STRICT = {"bug", "security", "concurrency", "data", "api"}
 CONFIGS = parse_labeled_args(os.sys.argv[1:], kind="configuration")
 
 
 def load(folder):
     run = BASE / folder
-    export = json.loads((run / "export.json").read_text())
+    frozen_revs = roster_of(run, folder)
+    snap = load_verified_judgments(run, folder, JUDGE, frozen_revs, require_claude=True)
+    export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
     tier = export.get("tier") or TIER
     tool = export["tool"]
     # The benchmark's own golden comments, as the run's reports read their categories: a copy in the
@@ -54,9 +61,6 @@ def load(folder):
         for entry in json.loads(f.read_text()):
             for gc in entry.get("comments", []):
                 cats[gc["comment"]] = gc.get("category", "")
-    frozen_revs = roster_of(run, folder)
-    evaluations = json.loads((run / f"scoring/results/{JUDGE}/evaluations.json").read_text())
-    verify_judgments(run, folder, JUDGE, export, evaluations, frozen_revs)
     strict = lambda item: cats.get(item["golden_comment"], item.get("category")) in STRICT
     prs = {}
     for url, pr in evaluations.items():
@@ -83,13 +87,34 @@ def load(folder):
     revisions.discard(None)
     if export.get("assay_commit"):
         revisions.add(export["assay_commit"])
+    reviewer = reviewer_of(run, folder, receipts)
     return {"export": export, "tier": tier, "limit": export.get("max_input_tokens"), "prs": prs, "receipts": receipts,
-            "keys": keys, "attempts": attempts, "folder": folder, "assay": revisions, "revisions": frozen_revs}
+            "keys": keys, "attempts": attempts, "folder": folder, "assay": revisions, "revisions": frozen_revs,
+            "provenance": provenance, "reviewer": reviewer}
 
 data = [[load(folder) for folder in folders.split(",")] for _, folders in CONFIGS]
-assert all(len(row) == len(REVIEWERS) for row in data), "name three run directories for each configuration"
+for (name, _), row in zip(CONFIGS, data):
+    if len(row) != len(REVIEWERS):
+        sys.exit(f"{name}: name {len(REVIEWERS)} run directories for each configuration (got {len(row)})")
+verify_matching_provenance([(f"{name} ({label})", run["provenance"])
+                            for (name, _), row in zip(CONFIGS, data) for label, run in zip(REVIEWERS, row)])
+for (name, _), row in zip(CONFIGS, data):
+    identities = [run["reviewer"] for run in row]
+    if len(set(identities)) != len(identities):
+        sys.exit(f"{name}: configuration lists the same reviewer more than once: "
+                 f"{', '.join(format_reviewer(i) for i in identities)}")
+base_reviewers = [run["reviewer"] for run in data[0]]
+for (name, _), row in zip(CONFIGS[1:], data[1:]):
+    for label, run, expected in zip(REVIEWERS, row, base_reviewers):
+        if run["reviewer"] != expected:
+            sys.exit(f"{name} ({label}): {run['folder']} was reviewed by {format_reviewer(run['reviewer'])}, "
+                     f"not {CONFIGS[0][0]}'s {format_reviewer(expected)}; check the directory order")
+for label, run, expected in zip(REVIEWERS, data[0], EXPECTED_REVIEWERS):
+    provider, model = run["reviewer"]
+    if model != expected[1] or (provider is not None and provider != expected[0]):
+        sys.exit(f"{CONFIGS[0][0]} ({label}): {run['folder']} was reviewed by {format_reviewer(run['reviewer'])}, "
+                 f"not expected {format_reviewer(expected)}; check the directory order")
 urls = sorted(data[0][0]["prs"])
-golden = data[0][0]["prs"][next(iter(urls))]
 # The golden comments the first run judges, each a pull request and a comment: a run that judges as many
 # others in their place judges other golden comments.
 GOLDEN = set().union(*(p["tp"] | p["fn"] for p in data[0][0]["prs"].values()))
@@ -100,16 +125,19 @@ for row in data:
             diff = sorted(u for u in set(run["revisions"]) | set(REVISIONS) if run["revisions"].get(u) != REVISIONS.get(u))
             sys.exit(f"{run['folder']} froze different base or head revisions than {data[0][0]['folder']} "
                      f"on {len(diff)} case{'s' if len(diff) != 1 else ''}; only runs on the same frozen revisions can be compared.")
-        assert sorted(run["prs"]) == urls, f"{run['folder']} judges other pull requests"
+        if sorted(run["prs"]) != urls:
+            sys.exit(f"{run['folder']} judges other pull requests than {data[0][0]['folder']}")
         universe = set().union(*(p["tp"] | p["fn"] for p in run["prs"].values()))
-        assert universe == GOLDEN, f"{run['folder']} judges other golden comments"
+        if universe != GOLDEN:
+            sys.exit(f"{run['folder']} judges other golden comments than {data[0][0]['folder']}")
 
 
 # What each configuration froze: its limit and tier, which its three runs share.
 FROZE = []
 for (name, _), row in zip(CONFIGS, data):
     froze = {(run["limit"], run["tier"]) for run in row}
-    assert len(froze) == 1, f"the runs named for {name} froze different limits or tiers"
+    if len(froze) != 1:
+        sys.exit(f"the runs named for {name} froze different limits or tiers")
     FROZE.append(froze.pop())
 
 

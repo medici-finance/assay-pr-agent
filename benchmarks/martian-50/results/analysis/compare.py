@@ -21,7 +21,7 @@ import statistics
 from collections import Counter
 from pathlib import Path
 
-from checks import (parse_labeled_args, roster_of, validate_judge_name, verify_judgments, verify_report_pair)
+from checks import (load_verified_judgments, parse_labeled_args, roster_of, validate_judge_name, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 RUNS = parse_labeled_args(
@@ -45,37 +45,13 @@ def pct(a, b):
     return f"{a / b:.1%}" if b else "-"
 
 
-def own_results(folder):
-    """The selected judge's report, as `own_judge.py` writes it: preferred in the judge's folder under
-    `scoring/results/<JUDGE>/`, falling back to the run's root only where that folder holds none.
-    Either copy's recorded `judge.model` must normalize to MARTIAN_JUDGE, and its companion Markdown
-    must match its `report_generation` when recorded."""
-    own, root = BASE / folder / f"scoring/results/{JUDGE}/own-results.json", BASE / folder / "own-results.json"
-    for path in (own, root):
-        if not path.exists():
-            continue
-        report = json.loads(path.read_text())
-        verify_report_pair(path, path.with_suffix(".md"), folder, report)
-        model = (report.get("judge") or {}).get("model")
-        if not isinstance(model, str) or model.replace("/", "_") != JUDGE:
-            raise SystemExit(f"{folder}: {path.relative_to(BASE / folder)} records judge {model!r}, not {JUDGE}; "
-                             "rescore this judge with own_judge.py")
-        return report
-    raise SystemExit(f"{folder} has no own-results.json in the {JUDGE} folder under scoring/results or at its root; judge it "
-                     "with own_judge.py")
-
-
-def load(folder, own):
+def load(folder):
     run = BASE / folder
-    export = json.loads((run / "export.json").read_text())
+    revisions = roster_of(run, folder)
+    snap = load_verified_judgments(run, folder, JUDGE, revisions, require_claude=True, load_own_report=True)
+    export, evaluations, own, provenance = snap["export"], snap["evaluations"], snap["own"], snap["provenance"]
     tier = export.get("tier") or TIER
     tool = export["tool"]
-    if own.get("tool") != tool:
-        raise SystemExit(f"{folder}: own-results.json records tool {own.get('tool')!r}, not {tool!r}; rescore with own_judge.py")
-    revisions = roster_of(run, folder)
-    judge_dir = run / f"scoring/results/{JUDGE}"
-    evaluations = json.loads((judge_dir / "evaluations.json").read_text())
-    verify_judgments(run, folder, JUDGE, export, evaluations, revisions)
     states, receipts = {}, {}
     for case in json.loads((run / "manifest.json").read_text()):
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
@@ -103,14 +79,12 @@ def load(folder, own):
         state = json.loads(path.read_text()).get("state")
         attempts["published" if state in ("reviewed", "degraded") else "refused: " + str(state)] += 1
     return {"tool": tool, "rows": rows, "states": states, "receipts": receipts, "revisions": revisions, "scorer": scorer,
-            "export": export, "attempts": attempts, "own": own,
+            "export": export, "attempts": attempts, "own": own, "provenance": provenance,
             "categories": scorer._load_golden_categories(run / "martian/offline/results")}
 
 
-data = {}
-for label, folder in RUNS:
-    own = own_results(folder)
-    data[label] = load(folder, own)
+data = {label: load(folder) for label, folder in RUNS}
+verify_matching_provenance([(label, data[label]["provenance"]) for label in LABELS])
 
 PROFILES = data[LABELS[0]]["scorer"].PROFILE_CATEGORIES
 
@@ -143,13 +117,17 @@ def prf(tp, fn, fp):
 
 
 universe = {label: set().union(*(row["tp"] | row["fn"] for row in data[label]["rows"].values())) for label in LABELS}
-assert all(universe[label] == universe[LABELS[0]] for label in LABELS), "the runs do not judge the same golden comments"
+for label in LABELS[1:]:
+    if universe[label] != universe[LABELS[0]]:
+        raise SystemExit(f"{label} does not judge the same golden comments as {LABELS[0]}; "
+                         "only runs on the same golden comments can be compared.")
 # The cases are the same in every run; which of them a run left files out of is its own, and is read
 # per run below.
 states = data[LABELS[0]]["states"]
 revisions = data[LABELS[0]]["revisions"]
 for label in LABELS:
-    assert set(data[label]["states"]) == set(states), f"{label} reviews other cases"
+    if set(data[label]["states"]) != set(states):
+        raise SystemExit(f"{label} reviews other cases than {LABELS[0]}")
     if data[label]["revisions"] != revisions:
         raise SystemExit(f"{label} froze different base or head revisions than {LABELS[0]}; only runs on the same frozen "
                          "revisions can be compared.")

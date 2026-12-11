@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import threading
 import procgroup
 from review_output import (FROZEN, NO_LIMIT, REVIEWERS, TIERS, Unreadable, check_run, kept_environment, load_reviewer,
-                           signed_in)
+                           signed_in, verify_candidate)
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -24,6 +24,8 @@ tier = None
 # The prompt limit each of a run's reviews runs within, where its freeze names one. None leaves each
 # to the limit the pinned package reads from its own settings.
 limit = None
+# The run's verified Assay pin, read once at startup (and verified against freeze.json).
+pin = None
 # The same narrow environment the ReviewBench runner gives a review: no forge token or setting,
 # and the settings a review invoked by hand keeps, so both find the provider's configuration.
 env = kept_environment()
@@ -39,13 +41,61 @@ def fetch(git, case):
     git("fetch", "--filter=blob:none", "--no-tags", "origin", case["base"], case["head"])
 
 
+def _candidate_artifacts(tier_name, key, findings_path):
+    """Best-effort list of the candidate and receipt paths needing recovery for a broken resume."""
+    artifacts = [f"{tier_name}/findings/{key}.json"]
+    try:
+        cand = json.loads(findings_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return artifacts
+    if isinstance(cand, dict) and "receipt_attempt" in cand:
+        attempt = cand.get("receipt_attempt")
+        if isinstance(attempt, str) and re.fullmatch(r"[a-f0-9]{32}", attempt):
+            artifacts.append(f"{tier_name}/attempts/{key}/{attempt}.json")
+        else:
+            artifacts.append(f"{tier_name}/attempts/{key}/ (invalid receipt_attempt {attempt!r})")
+    else:
+        artifacts.append(f"{tier_name}/receipts/{key}.json")
+    return artifacts
+
+
+def verify_existing_candidate(index, key, findings_path, active_pin, model):
+    """Verify an existing candidate before skipping it on resume. A surviving findings file whose
+    receipt is missing, corrupted, or mismatched with the frozen pin or reviewer is never silently
+    skipped; the runner stops and reports the exact artifacts needing recovery."""
+    try:
+        receipt, _, _ = verify_candidate(root / tier, key, findings_path.read_bytes(), active_pin)
+        if receipt["benchmark"].get("model") != model:
+            raise ValueError(f"receipt records reviewer model {receipt['benchmark'].get('model')!r}, not {model!r}")
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        artifacts = ", ".join(_candidate_artifacts(tier, key, findings_path))
+        stop.set()
+        raise RuntimeError(
+            f"case {index} ({key}) has an invalid existing candidate ({error}); artifacts needing recovery: "
+            f"{artifacts}. Remove {tier}/findings/{key}.json to re-review this case, or restore the matching receipt."
+        ) from None
+
+
 def review(index):
     case = cases[index]
     provider, model = reviewer["provider"], reviewer["model"]
     nwo, base, head = (case[k] for k in ("nwo", "base", "head"))
-    assert re.fullmatch(r"[\w.-]+/[\w.-]+", nwo) and all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head))
+    if not (isinstance(nwo, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", nwo)
+            and all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head))):
+        raise ValueError(f"case {index} has invalid repository or revision: {nwo!r} {base!r} {head!r}")
     key = f"{nwo.replace('/', '_')}_{case['pr_number']}-{head[:8]}"
-    if (root / tier / "findings" / (key + ".json")).exists() or stop.is_set():
+    if stop.is_set():
+        return
+    findings_path = root / tier / "findings" / (key + ".json")
+    if findings_path.exists():
+        active_pin = pin
+        if active_pin is None:
+            try:
+                active_pin = json.loads((root / "assay-pin.json").read_text())
+            except (OSError, json.JSONDecodeError) as error:
+                stop.set()
+                raise RuntimeError(f"assay-pin.json cannot be read while verifying existing candidate {key}: {error}") from None
+        verify_existing_candidate(index, key, findings_path, active_pin, model)
         return
     with TemporaryDirectory(prefix=f"martian-{index}-") as tmp:
         repo = Path(tmp) / "repo"
@@ -77,7 +127,7 @@ def review(index):
 
 
 def main():
-    global reviewer, tier, limit
+    global reviewer, tier, limit, pin
     if not ((root / "freeze.json").exists() and (root / "assay-pin.json").exists()):
         sys.exit("This run has no frozen roster. Run prepare.sh in a new directory.")
     # The roster is read once: the cases and the bytes checked against the freeze's digest are the
@@ -92,11 +142,11 @@ def main():
     # that were never frozen, and the run could not be scored.
     if hashlib.sha256(manifest).hexdigest() != freeze["manifest_sha256"]:
         sys.exit("the manifest differs from the frozen roster. Restore it, or prepare a new run directory.")
+    try:
+        pin = json.loads((root / "assay-pin.json").read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        sys.exit(f"assay-pin.json in this run cannot be read ({error}). Prepare a new run directory.")
     if "assay_commit" in freeze:
-        try:
-            pin = json.loads((root / "assay-pin.json").read_text())
-        except (OSError, json.JSONDecodeError) as error:
-            sys.exit(f"assay-pin.json in this run cannot be read ({error}). Prepare a new run directory.")
         if pin.get("commit") != freeze["assay_commit"] or ("assay_tag" in freeze and pin.get("tag") != freeze["assay_tag"]):
             sys.exit("assay-pin.json differs from the frozen Assay revision. Restore it, or prepare a new run directory.")
     # The tier and the prompt limit every review of this run runs within, read once here and given to

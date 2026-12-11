@@ -14,7 +14,7 @@ import random
 import sys
 from pathlib import Path
 
-from checks import parse_labeled_args, roster_of, validate_judge_name, verify_judgments
+from checks import load_verified_judgments, parse_labeled_args, roster_of, validate_judge_name, verify_matching_provenance
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 RUNS = parse_labeled_args(
@@ -28,12 +28,12 @@ STRICT = {"bug", "security", "concurrency", "data", "api"}
 
 
 def per_pr(folder, roster):
-    """(strict TP, FP, strict FN) for each PR in `roster`, after validating judgment provenance."""
+    """(strict TP, FP, strict FN) for each PR in `roster`, after validating judgment provenance
+    under shared judge and publication locks."""
     run = BASE / folder
-    export = json.loads((run / "export.json").read_text())
+    snap = load_verified_judgments(run, folder, JUDGE, roster, require_claude=False)
+    export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
     tool = export["tool"]
-    evaluations = json.loads((run / f"scoring/results/{JUDGE}/evaluations.json").read_text())
-    verify_judgments(run, folder, JUDGE, export, evaluations, roster)
     cats = {}
     for f in (run / "martian/offline/golden_comments").glob("*.json"):
         for entry in json.loads(f.read_text()):
@@ -53,7 +53,7 @@ def per_pr(folder, roster):
         strict_golden.update(tps)
         strict_golden.update(fns)
         out[url] = (len(tps), r["fp"], len(fns))
-    return out, strict_golden
+    return out, strict_golden, provenance
 
 
 rosters = {label: roster_of(BASE / folder, folder) for label, folder in RUNS}
@@ -63,6 +63,7 @@ for label in LABELS[1:]:
         sys.exit(f"{label} froze different pull requests or revisions than {LABELS[0]}; only runs on the same frozen "
                  "roster can be bootstrapped together")
 loaded = {label: per_pr(folder, rosters[label]) for label, folder in RUNS}
+verify_matching_provenance([(label, loaded[label][2]) for label in LABELS])
 data = {label: row[0] for label, row in loaded.items()}
 base_golden = loaded[LABELS[0]][1]
 for label in LABELS[1:]:

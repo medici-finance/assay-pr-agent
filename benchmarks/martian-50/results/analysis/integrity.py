@@ -14,8 +14,15 @@ import pathlib
 import statistics
 import sys
 
+from checks import RESULTS_LOCK, shared_lock
+
 run = pathlib.Path(sys.argv[1])
-export = json.loads((run / "export.json").read_text())
+with shared_lock(run / RESULTS_LOCK):
+    export = json.loads((run / "export.json").read_text())
+    bd_bytes = (run / "scoring/results/benchmark_data.json").read_bytes()
+if export.get("data_sha256") and hashlib.sha256(bd_bytes).hexdigest() != export["data_sha256"]:
+    sys.exit(f"{run}: scoring/results/benchmark_data.json does not match export.json's data_sha256; run export.py again")
+data = json.loads(bd_bytes)
 tier = export.get("tier") or os.environ.get("MARTIAN_TIER", "regular")
 recs = [json.loads(p.read_text()) for p in sorted((run / tier / "receipts").glob("*.json"))]
 if not recs:
@@ -29,12 +36,6 @@ def usage(r):
         cached = u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
         return total, cached, u.get("output_tokens", 0), (u.get("output_tokens_details") or {}).get("thinking_tokens", 0)
     return (u.get("input_tokens", 0), u.get("cached_input_tokens", 0), u.get("output_tokens", 0), u.get("reasoning_output_tokens", 0))
-
-
-bd_bytes = (run / "scoring/results/benchmark_data.json").read_bytes()
-if export.get("data_sha256") and hashlib.sha256(bd_bytes).hexdigest() != export["data_sha256"]:
-    sys.exit(f"{run}: scoring/results/benchmark_data.json does not match export.json's data_sha256; run export.py again")
-data = json.loads(bd_bytes)
 rows = [usage(r) for r in recs]
 print("  input %d | cached %d | output %d | reasoning %d" % tuple(sum(x[i] for x in rows) for i in range(4)))
 # The cap is read from each receipt, and not fixed at twelve: a mid-tier review that reached its cap

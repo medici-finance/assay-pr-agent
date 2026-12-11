@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 from export import golden_urls, reviews_digest, tool_of
-from roster import (REPORTS as REPORTS, check_freeze, frozen_json, judge_names, link_report_pair as link_report_pair, publish as publish, publish_pair, publishing, report_generation, verify_report_pair as verify_report_pair)
+from roster import (REPORTS as REPORTS, check_freeze, frozen_json, judge_names, link_report_pair as link_report_pair, publish as publish, publish_pair, publishing, read_report_pair as read_report_pair, report_generation, shared_publishing, verify_report_pair as verify_report_pair)
 
 PROFILES = ("strict", "core", "all")
 # The pipeline steps a tool with discrete findings still goes through: grouping duplicates, then judging.
@@ -70,7 +70,7 @@ def forget_stale(folder, saved, fresh, tool):
             if not state[url]:
                 del state[url]
         if stale:
-            path.write_text(json.dumps(state, indent=2))
+            publish(path, json.dumps(state, indent=2))
 
 
 def load_scorer(martian):
@@ -232,6 +232,15 @@ def check_current_export(run, exported):
             or hashlib.sha256(data).hexdigest() != exported.get("data_sha256")):
         sys.exit("another export was written while this run was being scored; the report was not replaced. "
                  "Score the current export instead.")
+    if exported.get("reviews_sha256") and exported.get("tier") and (run / "freeze.json").exists():
+        try:
+            current_reviews = reviews_digest(run, exported["tier"])
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            sys.exit("the run's reviews or freeze changed while this run was being scored; nothing was replaced. "
+                     "Run export.py and score the current export instead.")
+        if current_reviews != exported.get("reviews_sha256"):
+            sys.exit("the run's reviews changed while this run was being scored; nothing was replaced. "
+                     "Run export.py and score the current export instead.")
 
 
 def scopes(run):
@@ -246,7 +255,7 @@ def scopes(run):
     return cases, [url for index, url in enumerate(cases) if index not in touched]
 
 
-def judge(run, martian, model, tool, data):
+def judge(run, martian, model, tool, data, exported=None):
     """Run the pipeline's two steps for one judge model over the export's data as it was checked; it
     resumes from what an earlier run judged. A child runs from the run's scoring directory, so no path
     built from it can be relative. Each step is given the lock's open file and holds the lock while it
@@ -262,27 +271,32 @@ def judge(run, martian, model, tool, data):
         sys.exit("this run has no export; run export.py before scoring it")
     base = judge_env(model)["MARTIAN_BASE_URL"]
     with holding(folder, model) as lock:
+        # Revalidate the export under the judge lock before mutating saved judgments or metadata so a
+        # paused scorer for an earlier export never deletes newer paid judgments.
+        if exported is not None:
+            with shared_publishing(run):
+                check_current_export(run, exported)
         copy_golden(martian, run)
         check_endpoint(folder, model, base)
         fresh = candidate_digests(data, tool)
         forget_stale(folder, saved_digests(folder), fresh, tool)
-        (folder / "candidates.json").write_text(json.dumps(candidates(data, tool), indent=2) + "\n")
-        # Written first, so that a call that is interrupted keeps the judgments it did make.
-        (folder / "judged.json").write_text(json.dumps(fresh, indent=2) + "\n")
-        # Written before the first call, so that a call that is interrupted leaves the endpoint its
+        publish(folder / "candidates.json", json.dumps(candidates(data, tool), indent=2) + "\n")
+        # Written first, atomically, so that a call that is interrupted keeps the judgments it did make.
+        publish(folder / "judged.json", json.dumps(fresh, indent=2) + "\n")
+        # Written before the first call, atomically, so that an interrupted call leaves the endpoint its
         # judgments came from.
-        (folder / "judge.json").write_text(json.dumps({"model": model, "base_url": base}, indent=2) + "\n")
+        publish(folder / "judge.json", json.dumps({"model": model, "base_url": base}, indent=2) + "\n")
         python = martian / "offline/.venv/bin/python"
         with (run / "scoring" / f"{name}.log").open("a") as log:
             for step in STEPS:
                 subprocess.run([str(python), "-m", step, "--tool", tool], cwd=run / "scoring", env=judge_env(model),
                                stdout=log, stderr=subprocess.STDOUT, check=True, pass_fds=(lock.fileno(),))
         state = json.loads((folder / "evaluations.json").read_text())
-        (folder / "judged.json").write_text(json.dumps({url: fresh[url] for url, row in state.items() if tool in row}, indent=2) + "\n")
+        publish(folder / "judged.json", json.dumps({url: fresh[url] for url, row in state.items() if tool in row}, indent=2) + "\n")
         return state, {"model": model, "base_url": base}
 
 
-def rescored(folder, model, data, tool):
+def rescored(folder, model, data, tool, run=None, exported=None):
     """A judge's saved judgments for `--rescore`, or None where it has none. The folder is read under
     the judge's lock, from the check of who made its judgments to the read of them, as `judge` holds
     it: a command judging this judge in another process could otherwise replace the judgments, or the
@@ -291,6 +305,9 @@ def rescored(folder, model, data, tool):
     if not folder.exists():
         return None
     with holding(folder, model):
+        if run is not None and exported is not None:
+            with shared_publishing(run):
+                check_current_export(run, exported)
         check_rescored(folder, model)
         path = folder / "evaluations.json"
         if not path.exists():
@@ -449,9 +466,9 @@ def main():
         if args.rescore:
             # Saved judgments are reused unread. One made for another export of its case would be scored
             # beside the export's counts, and our own judge's under an endpoint judge's name.
-            states[name] = rescored(run / "scoring/results" / name, model, data, tool)
+            states[name] = rescored(run / "scoring/results" / name, model, data, tool, run=run, exported=exported)
         else:
-            states[name] = judge(run, martian, model, tool, data)
+            states[name] = judge(run, martian, model, tool, data, exported=exported)
     results = results_for(run, martian, tool, models, exported, states)
     # Both files share a deterministic generation ID and are switched together through one atomic
     # generation symlink under the run's publication lock, so an interruption or concurrent reader

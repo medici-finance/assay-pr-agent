@@ -27,8 +27,8 @@ from types import SimpleNamespace
 
 from roster import OWN_JUDGES, check_freeze, judge_names
 from score import (SAVED, candidates, candidate_digests, check_current_export, checked_export, copy_golden, forget_stale,
-                   holding, link_report_pair, load_scorer, publish_pair, publishing, report_generation, saved_digests, scopes,
-                   stale_cases, summarise)
+                   holding, link_report_pair, load_scorer, publish, publish_pair, publishing, report_generation, saved_digests,
+                   scopes, shared_publishing, stale_cases, summarise)
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CLAUDE_CONFIG_DIR", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
@@ -98,7 +98,7 @@ def check_frozen(freeze, model):
                  f"no model call, with --own-judge {model}.")
 
 
-def judge(run, martian, model, tool, data, args):
+def judge(run, martian, model, tool, data, args, exported=None):
     """Group and judge the export's comments with the CLI in place of the endpoint, in the judge's
     own folder, from its provenance check to its last write. What the steps left is read under the
     judge's lock and returned: the report is built from that, not from a later read of the folder."""
@@ -108,6 +108,11 @@ def judge(run, martian, model, tool, data, args):
     # it: two would each pass the check on a folder that held nothing saved, and would then write over
     # each other's groups and judgments.
     with holding(folder, model):
+        # Revalidate the export under the judge lock before mutating saved judgments or metadata so a
+        # paused scorer for an earlier export never deletes newer paid judgments.
+        if exported is not None:
+            with shared_publishing(run):
+                check_current_export(run, exported)
         copy_golden(martian, run)
         check_model(folder, model)
         fresh = candidate_digests(data, tool)
@@ -116,12 +121,12 @@ def judge(run, martian, model, tool, data, args):
         # the folder holds: left in place, the judgment would be kept for candidates it was not made
         # for, and judged.json, written next, would say it was made for these.
         forget_stale(folder, saved_digests(folder), fresh, tool)
-        (folder / "candidates.json").write_text(json.dumps(candidates(data, tool), indent=2) + "\n")
-        # Written first, so that a call that is interrupted keeps the judgments it did make.
-        (folder / "judged.json").write_text(json.dumps(fresh, indent=2) + "\n")
-        # Written before the first call, so that a call that is interrupted leaves the judge its
+        publish(folder / "candidates.json", json.dumps(candidates(data, tool), indent=2) + "\n")
+        # Written first, atomically, so that a call that is interrupted keeps the judgments it did make.
+        publish(folder / "judged.json", json.dumps(fresh, indent=2) + "\n")
+        # Written before the first call, atomically, so that an interrupted call leaves the judge its
         # judgments came from.
-        (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": model}, indent=2) + "\n")
+        publish(folder / "judge.json", json.dumps({"provider": "claude", "model": model}, indent=2) + "\n")
         # Children run from the run's scoring directory, so no path built from it can be relative.
         os.chdir(run / "scoring")
         sys.path.insert(0, str(martian / "offline"))
@@ -144,10 +149,12 @@ def judge(run, martian, model, tool, data, args):
         sys.argv = ["step", "--tool", tool]
         asyncio.run(dedup.main())
         asyncio.run(judge_comments.main())
-        return json.loads((folder / "evaluations.json").read_text())
+        state = json.loads((folder / "evaluations.json").read_text())
+        publish(folder / "judged.json", json.dumps({url: fresh[url] for url, row in state.items() if tool in row}, indent=2) + "\n")
+        return state
 
 
-def saved(folder, model, data, tool):
+def saved(folder, model, data, tool, run=None, exported=None):
     """The judge's saved judgments for `--rescore`. The folder is read under the judge's lock, from its
     check of who made the judgments to the read of them, as `judge` holds it: a command judging this
     judge in another process could otherwise replace the judgments, or the candidates they were made
@@ -155,6 +162,9 @@ def saved(folder, model, data, tool):
     if not folder.exists():
         sys.exit(f"this run holds no judgments of {model} to score; run own_judge.py without --rescore to judge it")
     with holding(folder, model):
+        if run is not None and exported is not None:
+            with shared_publishing(run):
+                check_current_export(run, exported)
         check_model(folder, model)
         path = folder / "evaluations.json"
         if not path.exists():
@@ -256,9 +266,9 @@ def main():
     os.environ["MARTIAN_MODEL"] = args.model
     folder = run / "scoring/results" / folder_name
     if args.rescore:
-        evaluations = saved(folder, args.model, data, tool)
+        evaluations = saved(folder, args.model, data, tool, run=run, exported=exported)
     else:
-        evaluations = judge(run, run / "martian", args.model, tool, data, args)
+        evaluations = judge(run, run / "martian", args.model, tool, data, args, exported=exported)
     score(run, folder, args.model, tool, evaluations, frozen, one_judge(freeze), exported)
 
 

@@ -16,7 +16,7 @@ from pathlib import Path
 import sys
 
 from by_pr import by_pull_request
-from checks import named_paths, parse_labeled_args, roster_of, same_path, validate_judge_name, verify_judgments
+from checks import (load_verified_judgments, named_paths, parse_labeled_args, roster_of, same_path, validate_judge_name, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 RUNS = parse_labeled_args(
@@ -57,12 +57,11 @@ def categories(folder):
 
 def judged(folder, roster):
     """A run's judgments under the strict profile after validating provenance and full roster
-    coverage against its current export."""
+    coverage against its current export under shared judge and publication locks."""
     run = BASE / folder
-    export = export_of(folder)
+    snap = load_verified_judgments(run, folder, JUDGE, roster, require_claude=False)
+    export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
     tool = export["tool"]
-    evaluations = json.loads((run / f"scoring/results/{JUDGE}/evaluations.json").read_text())
-    verify_judgments(run, folder, JUDGE, export, evaluations, roster)
     cats = categories(folder)
     strict = lambda item: cats.get(item["golden_comment"], item.get("category")) in STRICT
     pull_requests, hit, missed = set(), set(), set()
@@ -75,12 +74,12 @@ def judged(folder, roster):
         pull_requests.add(url)
         hit |= {(url, t["golden_comment"]) for t in row["true_positives"] if strict(t)}
         missed |= {(url, f["golden_comment"]) for f in row["false_negatives"] if strict(f)}
-    return pull_requests, hit, missed
+    return pull_requests, hit, missed, provenance
 
 
 def counted(runs, name):
     """How many of each kind a run judged, as its refusal names them."""
-    pull_requests, hit, missed = runs[name]
+    pull_requests, hit, missed, _ = runs[name]
     comments = len(hit | missed)
     return (f"judged {len(pull_requests)} pull request{'s' if len(pull_requests) != 1 else ''} and {comments} strict golden "
             f"comment{'s' if comments != 1 else ''}")
@@ -99,8 +98,9 @@ for label in labels[1:]:
         sys.exit(f"{label} froze different base or head revisions than {labels[0]}; only runs on the same frozen "
                  "revisions can be compared.")
 judgments = {label: judged(folder, rosters[label]) for label, folder in RUNS}
+verify_matching_provenance([(label, judgments[label][3]) for label in labels])
 for label in labels[1:]:
-    pull_requests, hit, missed = judgments[label]
+    pull_requests, hit, missed, _ = judgments[label]
     if pull_requests != judgments[labels[0]][0] or hit | missed != judgments[labels[0]][1] | judgments[labels[0]][2]:
         sys.exit(f"{label}: its judge {counted(judgments, label)} where {labels[0]}'s {counted(judgments, labels[0])}. A hit in a "
                  "pull request one run never judged would count as the other's alone. Nothing is compared.")
@@ -137,13 +137,16 @@ for (url, text) in sorted(never):
     if not paths:
         continue
     named += 1
-    left = [label for label in labels
-            if any(same_path(p, f)
-                   for key, files in left_out[label].items() if key.startswith(key_prefix + "-") for f in files for p in paths)]
+    omitted_by_label = {
+        label: [f for key, files in left_out[label].items() if key.startswith(key_prefix + "-") for f in files]
+        for label in labels
+    }
+    left = [label for label in labels if any(same_path(p, f) for p in paths for f in omitted_by_label[label])]
     if not left:
         continue
     some += 1
-    every += len(left) == len(labels)
+    if any(all(any(same_path(p, f) for f in omitted_by_label[label]) for label in labels) for p in paths):
+        every += 1
     if len(examples) < 4:
         examples.append((nwo_pr, text[:150].replace("\n", " "), left))
 print(f"\nStrict golden comments found by none of the {len(labels)} runs: {len(never)}")

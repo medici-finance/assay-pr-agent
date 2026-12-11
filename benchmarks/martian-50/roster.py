@@ -264,11 +264,20 @@ def judge_names(models):
 
 @contextlib.contextmanager
 def publishing(run):
-    """Hold the run's publication lock while a command publishes export or report files. Commands
-    writing exports or scoring different judges share this lock so neither two exporters nor two
-    report writers nor an exporter and a scorer interleave file replacements."""
+    """Hold the run's publication lock exclusively while a command publishes export or report files.
+    Commands writing exports or scoring different judges share this lock so neither two exporters
+    nor two report writers nor an exporter and a scorer interleave file replacements."""
     with (Path(run) / REPORTS).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def shared_publishing(run):
+    """Hold the run's publication lock shared while a reader verifies or reads export and report
+    files together. Always acquired after a judge's `scoring.lock` when both are held."""
+    with (Path(run) / REPORTS).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
         yield
 
 
@@ -349,13 +358,67 @@ def link_report_pair(directory, stem, target_current):
     _ensure_symlink(directory / f"{stem}.md", f".{stem}.current/{stem}.md")
 
 
-def verify_report_pair(json_path, md_path, record=None):
+def read_report_pair(json_path, md_path, *, retries=5):
+    """Read and verify a report JSON + Markdown pair from a single generation.
+
+    When both files are canonical symlinks through `.<stem>.current`, the `.current` symlink is
+    resolved once and both files are read from that single generation directory; if a concurrent
+    `publish_pair` switches `.current` and prunes the old generation between lookup and read, or
+    switches during a non-symlink transition, the read retries up to `retries` times before failing.
+    Returns `(record, md_text, generation)` (`generation` is None for legacy pairs without one)."""
+    json_path, md_path = Path(json_path), Path(md_path)
+    stem, directory = json_path.stem, json_path.parent
+    want_json_link = f".{stem}.current/{json_path.name}"
+    want_md_link = f".{stem}.current/{md_path.name}"
+    last_error = None
+    for attempt in range(max(1, retries)):
+        try:
+            json_link = os.readlink(json_path) if json_path.is_symlink() else None
+            md_link = os.readlink(md_path) if md_path.is_symlink() else None
+            if json_link == want_json_link and md_link == want_md_link:
+                gen_dir = (directory / f".{stem}.current").resolve(strict=True)
+                j_text = (gen_dir / json_path.name).read_text()
+                md_file = gen_dir / md_path.name
+                md_exists = md_file.exists()
+                m_text = md_file.read_text() if md_exists else None
+            else:
+                j_text = json_path.read_text()
+                md_exists = md_path.exists()
+                m_text = md_path.read_text() if md_exists else None
+        except FileNotFoundError as error:
+            last_error = error
+            if attempt + 1 < retries and (json_path.exists() or json_path.is_symlink()):
+                continue
+            raise
+        record = json.loads(j_text)
+        json_gen = record.get("report_generation")
+        md_gen = None
+        if md_exists:
+            matches = REPORT_GEN_RE.findall(m_text)
+            if len(matches) > 1:
+                raise ValueError(f"{md_path.name} records multiple report generations")
+            if len(matches) == 1:
+                md_gen = matches[0]
+        if json_gen is None and md_gen is None:
+            return record, m_text, None
+        if md_exists and json_gen == md_gen:
+            return record, m_text, json_gen
+        last_error = ValueError(f"{json_path.name} ({json_gen}) and {md_path.name} ({md_gen}) do not match one report generation")
+        if attempt + 1 < retries:
+            continue
+        raise last_error
+    raise last_error
+
+
+def verify_report_pair(json_path, md_path, record=None, *, retries=5):
     """Verify that a report JSON + Markdown pair share one generation when either records one.
     Legacy pairs written before `report_generation` existed pass when neither records one; if either
-    records a generation, both files must exist and match exactly."""
+    records a generation, both files must exist and match exactly. When `record` is omitted, both
+    files are loaded together via `read_report_pair` so concurrent switches never tear the pair."""
     json_path, md_path = Path(json_path), Path(md_path)
     if record is None:
-        record = json.loads(json_path.read_text())
+        _, _, generation = read_report_pair(json_path, md_path, retries=retries)
+        return generation
     json_gen = record.get("report_generation")
     md_gen = None
     if md_path.exists():
@@ -464,12 +527,12 @@ def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges
     golden_side = [{"index": case["index"]} | {name: case.pop(name) for name in ("golden_url", "source_file", "az_comment")}
                    for case in cases]
     manifest, golden_rows = json.dumps(cases, indent=1) + "\n", json.dumps(golden_side, indent=1) + "\n"
-    (run / "manifest.json").write_text(manifest)
+    publish(run / "manifest.json", manifest)
     overlap_rows = json.dumps({
         "rosters": rosters_checked, "overlapping": overlapping, "overlap_free": [case["index"] for case in cases if case["index"] not in touched]},
         indent=1) + "\n"
-    (run / "golden.json").write_text(golden_rows)
-    (run / "overlap.json").write_text(overlap_rows)
+    publish(run / "golden.json", golden_rows)
+    publish(run / "overlap.json", overlap_rows)
     pin = json.loads((run / "assay-pin.json").read_text())
     freeze = {
         "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -492,7 +555,7 @@ def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges
         "records_checked_against_copies": checked, "rosters_checked": len(rosters_checked), "overlapping_cases": len(touched),
         # What the benchmark's published copies of the cases held when the roster was frozen.
         "copies": dict(copies, gone_by_tool=gone, another_base_by_tool=another_base, on_another_head=another_head)}
-    (run / "freeze.json").write_text(json.dumps(freeze, indent=1) + "\n")
+    publish(run / "freeze.json", json.dumps(freeze, indent=1) + "\n")
     return freeze
 
 
