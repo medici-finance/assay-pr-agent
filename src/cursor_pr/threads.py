@@ -408,10 +408,9 @@ class Helper:
         if (not isinstance(rows, list) or type(answer.get("complete")) is not bool
                 or not all(isinstance(row, dict) for row in rows)):
             raise ReviewError("Invalid review thread list")
-        if not answer["complete"] and all(row.get("complete") is True for row in rows):
-            # The library also marks the listing incomplete for a thread with more comments than it
-            # reads; that thread is left alone and the others go on. With every thread whole, the list
-            # itself was cut, and a thread it left out cannot be told from absent: nothing is written.
+        if not answer["complete"]:
+            # The forge uses the same flag for truncated comments and truncated thread pagination.
+            # Even when a returned thread has truncated comments, other threads may be missing.
             raise ReviewError("The review thread list is incomplete")
         return [found for row in rows if (found := shaped(row, self.me))]
 

@@ -925,16 +925,16 @@ class RefusalTests(Harness):
         self.assertEqual([w[0] for w in forge.writes], ["reply"])
 
 
-    def test_a_thread_with_more_comments_than_the_library_reads_is_left_alone(self):
-        # The library marks the listing incomplete for that thread too; the others are still read whole.
+    def test_truncated_thread_comments_stop_reconciliation(self):
         forge = self.setup_forge("github")
         unreadable, readable = forge.thread(), forge.thread()
         forge.incomplete = {unreadable["id"]}
-        report = self.run_twice("github")
-        self.assertEqual((report["thread_reconciliation"], report["thread_states"], report["threads_resolved"]),
-                         ("done", {"fixed": 2}, 1))
-        self.assertTrue(readable["resolved"])
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
+        self.assertFalse(readable["resolved"])
         self.assertFalse(unreadable["resolved"])
+
     def test_a_current_head_thread_seen_resolved_is_remembered(self):
         forge = self.setup_forge("github")
         thread = forge.thread(body=inline_body(head=NEW), resolved=True)
@@ -968,9 +968,17 @@ class RefusalTests(Harness):
                     report = self.run_twice(provider)
                     self.assertEqual((report["thread_states"], forge.writes), ({}, []))
                     self.assertEqual(list((self.state / "thread-reconciliation").glob("*.resolved")), [])
-                    # A listing cut short, with every thread it has read whole: threads it left out
-                    # cannot be told from absent, so the run stops.
-                    forge.listing = lambda answer: answer.__setitem__("complete", False)
+                    unreadable = forge.thread()
+                    omitted = forge.thread()
+
+                    def cut_listing(answer):
+                        answer["complete"] = False
+                        answer["threads"] = [row for row in answer["threads"] if row["id"] != omitted["id"]]
+                        for row in answer["threads"]:
+                            if row["id"] == unreadable["id"]:
+                                row["complete"] = False
+
+                    forge.listing = cut_listing
                     with self.assertLogs("cursor_pr.threads", level="WARNING"):
                         report = self.run_twice(provider)
                     self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
