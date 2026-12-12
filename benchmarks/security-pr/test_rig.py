@@ -127,5 +127,30 @@ else:
             finding_scores.score(self.root, register)
 
 
+    def test_benign_false_positive_task_rate(self):
+        tasks = [dict(project="fixture", task_id=name) for name in ("flagged", "clean", "failed")]
+        records = [dict(tasks[2], status="failed")]
+        labels = [dict(task, defects=[], verdicts={}) for task in tasks]
+        for task, label, predictions in zip(tasks[:2], labels[:2], [[ROW, dict(ROW, title="Second finding")], []]):
+            output = self.root / task["task_id"]
+            output.mkdir()
+            raw = json.dumps({"predictions": predictions}).encode()
+            (output / "findings.json").write_bytes(raw)
+            records.append(dict(task, status="succeeded", output_dir=task["task_id"],
+                                findings_sha256=hashlib.sha256(raw).hexdigest()))
+            label["verdicts"] = {finding_scores.digest(prediction): None for prediction in predictions}
+
+        for assignments, terminal, adjudicated, expected in (
+            (tasks, records, labels, (3, 1, 0.5, 1, 2)),
+            (tasks[2:], records[:1], labels[2:], (1, 0, None, 1, 0)),
+        ):
+            with self.subTest(assignments=assignments):
+                manifest = dict(assignments=assignments, tasks=terminal, roster_sha256="r")
+                (self.root / "manifest.json").write_text(json.dumps(manifest))
+                result = finding_scores.score(self.root, dict(roster_sha256="r", tasks=adjudicated))
+                self.assertEqual((result["benign_tasks"], result["benign_fp_tasks"],
+                                  result["benign_fp_task_rate"], result["failed_tasks"], result["fp"]), expected)
+
+
 if __name__ == "__main__":
     unittest.main()
