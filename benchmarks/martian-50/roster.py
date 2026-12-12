@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import uuid
 
 from review_output import REVIEWERS, load_reviewer
@@ -32,13 +33,15 @@ PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)/?")
 SHA = re.compile(r"[0-9a-f]{40}")
 # The judges the benchmark publishes results for, by the model ID its gateway takes.
 JUDGES = ("anthropic/claude-opus-4-5-20251101", "anthropic/claude-sonnet-4-5-20250929", "openai/gpt-5.2")
-# The benchmark files a score depends on, hashed into the freeze.
-SCORED_FILES = ("offline/golden_comments", "offline/results/benchmark_data.json", "offline/analysis/score_profiles.py",
-                "offline/code_review_benchmark/step2_5_dedup_candidates.py",
-                "offline/code_review_benchmark/step3_judge_comments.py")
-FIELDS = ("pr_title", "original_url", "source_repo", "golden_comments", "golden_source_file", "az_comment")
+GOLDEN_COMMENTS_DIR = "offline/golden_comments"
 # The benchmark's published data, which the export reads each case's golden entry from.
 BENCHMARK_DATA = "offline/results/benchmark_data.json"
+SCORE_PROFILES = "offline/analysis/score_profiles.py"
+STEP_DEDUP = "offline/code_review_benchmark/step2_5_dedup_candidates.py"
+STEP_JUDGE = "offline/code_review_benchmark/step3_judge_comments.py"
+# The benchmark files a score depends on, hashed into the freeze.
+SCORED_FILES = (GOLDEN_COMMENTS_DIR, BENCHMARK_DATA, SCORE_PROFILES, STEP_DEDUP, STEP_JUDGE)
+FIELDS = ("pr_title", "original_url", "source_repo", "golden_comments", "golden_source_file", "az_comment")
 # A run's files that the freeze holds a digest of and that the export and the scorer parse, each with
 # the sentence it is refused by.
 FROZEN_FILES = {"manifest.json": ("manifest_sha256", "the roster differs from the frozen manifest"),
@@ -204,22 +207,113 @@ def overlap(case, row):
     return None
 
 
-def frozen_json(run, martian, name):
+def snapshot_directory(path):
+    """Read all regular files under `path` once in sorted relative-path order and return
+    `(sha256_digest, [(rel_path, raw_bytes), ...])`, or `(None, [])` when absent or not a directory."""
+    path = Path(path)
+    if not path.is_dir():
+        return None, []
+    entries, rows = [], []
+    for item in sorted(p for p in path.rglob("*") if p.is_file()):
+        raw = item.read_bytes()
+        rel = item.relative_to(path)
+        entries.append((rel, raw))
+        rows.append(f"{rel} {hashlib.sha256(raw).hexdigest()}")
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest(), entries
+
+
+def frozen_benchmark_bytes(martian, rel, freeze):
+    """Read one benchmark file under `martian` once, verify its SHA-256 against
+    `freeze['benchmark_sha256']`, and return those exact bytes so callers never re-read from disk."""
+    benchmark_sha = freeze.get("benchmark_sha256") if isinstance(freeze, dict) else None
+    expected = benchmark_sha.get(rel) if isinstance(benchmark_sha, dict) else None
+    if not isinstance(expected, str) or not expected:
+        raise ValueError(f"the benchmark file {rel} differs from the freeze")
+    path = Path(martian) / rel
+    try:
+        if not path.is_file():
+            raise ValueError(f"the benchmark file {rel} differs from the freeze")
+        raw = path.read_bytes()
+    except OSError:
+        raise ValueError(f"the benchmark file {rel} differs from the freeze") from None
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError(f"the benchmark file {rel} differs from the freeze")
+    return raw
+
+
+def frozen_benchmark_directory(martian, rel, freeze):
+    """Read one benchmark directory under `martian` once, verify its digest against
+    `freeze['benchmark_sha256']`, and return the verified `[(rel_path, raw_bytes), ...]` entries."""
+    benchmark_sha = freeze.get("benchmark_sha256") if isinstance(freeze, dict) else None
+    expected = benchmark_sha.get(rel) if isinstance(benchmark_sha, dict) else None
+    if not isinstance(expected, str) or not expected:
+        raise ValueError(f"the benchmark file {rel} differs from the freeze")
+    try:
+        actual, entries = snapshot_directory(Path(martian) / rel)
+    except OSError:
+        raise ValueError(f"the benchmark file {rel} differs from the freeze") from None
+    if actual != expected:
+        raise ValueError(f"the benchmark file {rel} differs from the freeze")
+    return entries
+
+
+def parse_golden_categories(entries, benchmark_data=None):
+    """Build `{comment: category}` from verified `(rel_path, raw_bytes)` golden-comment entries,
+    falling back to verified `benchmark_data` when `golden_comments` yields none."""
+    lookup = {}
+    for rel, raw in entries:
+        if rel.parent == Path(".") and rel.suffix == ".json":
+            data = json.loads(raw)
+            for entry in data if isinstance(data, list) else []:
+                if not isinstance(entry, dict):
+                    continue
+                for gc in entry.get("comments") or []:
+                    if isinstance(gc, dict):
+                        comment = gc.get("comment", "")
+                        category = gc.get("category", "")
+                        if comment and category:
+                            lookup[comment] = category
+    if not lookup and isinstance(benchmark_data, dict):
+        for entry in benchmark_data.values():
+            if not isinstance(entry, dict):
+                continue
+            for gc in entry.get("golden_comments") or []:
+                if isinstance(gc, dict):
+                    comment = gc.get("comment", "")
+                    category = gc.get("category", "")
+                    if comment and category:
+                        lookup[comment] = category
+    return lookup
+
+
+def load_verified_module(module_name, source_path, source_bytes):
+    """Execute already-verified Python `source_bytes` into a fresh module without re-reading disk."""
+    module = types.ModuleType(module_name)
+    module.__file__ = str(source_path)
+    exec(compile(source_bytes, str(source_path), "exec"), module.__dict__)
+    return module
+
+
+def frozen_json(run, martian, name, freeze=None):
     """A file the freeze holds a digest of, parsed from the bytes that were checked against it: the
-    manifest, the golden links, the overlap check or the benchmark's published data. A file hashed by
-    `check_freeze` and read again to be parsed may be another, as one substituted after the check and
-    restored before the scorer looked: here the bytes that are hashed are the bytes that are parsed."""
-    freeze = json.loads((Path(run) / "freeze.json").read_text())
+    manifest, the golden links, the overlap check or the benchmark's published data. When `freeze`
+    is supplied, digests are verified against that already-loaded snapshot rather than re-reading
+    `freeze.json`, so swapping `freeze.json` together with an input file cannot mix two freezes."""
+    if freeze is None:
+        freeze = json.loads((Path(run) / "freeze.json").read_text())
     if name == BENCHMARK_DATA:
-        path, expected, refused = Path(martian) / name, freeze["benchmark_sha256"].get(name), f"the benchmark file {name} differs from the freeze"
+        benchmark_sha = freeze.get("benchmark_sha256") if isinstance(freeze, dict) else None
+        path, expected, refused = (Path(martian) / name,
+                                   benchmark_sha.get(name) if isinstance(benchmark_sha, dict) else None,
+                                   f"the benchmark file {name} differs from the freeze")
     else:
         key, refused = FROZEN_FILES[name]
-        path, expected = Path(run) / name, freeze.get(key)
+        path, expected = Path(run) / name, freeze.get(key) if isinstance(freeze, dict) else None
     try:
         data = path.read_bytes()
     except OSError:
         raise ValueError(f"{name} cannot be read, where the freeze holds its digest") from None
-    if hashlib.sha256(data).hexdigest() != expected:
+    if not isinstance(expected, str) or not expected or hashlib.sha256(data).hexdigest() != expected:
         raise ValueError(refused)
     return json.loads(data)
 

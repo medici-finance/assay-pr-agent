@@ -412,7 +412,8 @@ for (name, _), row in zip(CONFIGS, data):
 
 
 def usage(r):
-    return receipt_usage(r)[:3]
+    inp, cache_read, cache_write, out, _ = receipt_usage(r, include_cache_write=True)
+    return inp, cache_read, cache_write, out
 
 
 print("\n## D. Control: the cases whose two reviews are alike in estimated prompt size and coverage")
@@ -442,12 +443,12 @@ for index, ((name, _), row) in enumerate(list(zip(CONFIGS, data))):
         print(f"{label:<11} {len(same):>11} {later[0] + later[2]:>7} {str(first):>18} {str(later):>18} {gained:>6} {lost:>4}")
 
 print("\n## E. Tokens and time per review, from the receipts")
-print(f"{'configuration':<18} {'reviewer':<11} {'input':>10} {'cached':>10} {'output':>8} {'calls':>6} {'median s':>8} {'p90 s':>6} {'total h':>7} {'attempts':>9} {'refused':>8}")
+print(f"{'configuration':<18} {'reviewer':<11} {'input':>10} {'cache read':>10} {'cache write':>11} {'output':>8} {'calls':>6} {'median s':>8} {'p90 s':>6} {'total h':>7} {'attempts':>9} {'refused':>8}")
 for (name, _), row in zip(CONFIGS, data):
     for label, run in zip(REVIEWERS, row):
         rec = list(run["receipts"].values())
         used = [usage(r) for r in rec]
-        inp, cached, out = (sum(x[i] for x in used) for i in range(3))
+        inp, cache_read, cache_write, out = (sum(x[i] for x in used) for i in range(4))
         calls = sum(r.get("model_invocations", 0) for r in rec)
         secs = sorted(s for r in rec for s in [(r.get("benchmark") or {}).get("elapsed_seconds")]
                       if isinstance(s, (int, float)) and not isinstance(s, bool))
@@ -457,7 +458,7 @@ for (name, _), row in zip(CONFIGS, data):
             tot_h = f"{sum(secs) / 3600:>7.2f}"
         else:
             med_s, p90_s, tot_h = f"{'n/a':>8}", f"{'n/a':>6}", f"{'n/a':>7}"
-        print(f"{name:<18} {label:<11} {inp:>10,} {cached:>10,} {out:>8,} {calls:>6} {med_s} {p90_s} "
+        print(f"{name:<18} {label:<11} {inp:>10,} {cache_read:>10,} {cache_write:>11,} {out:>8,} {calls:>6} {med_s} {p90_s} "
               f"{tot_h} {sum(run['attempts'].values()):>9} {run['attempts'].get('refused', 0):>8}")
 
 print("\n## F. The mid tier's own steps, beside its baseline (receipts)")

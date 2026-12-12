@@ -27,11 +27,11 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-from roster import OWN_JUDGES, check_freeze, judge_names
+from roster import OWN_JUDGES, STEP_DEDUP, STEP_JUDGE, check_freeze, judge_names, load_verified_module
 from score import (SAVED, candidates, candidate_digests, check_current_export, checked_export, copy_golden, forget_stale,
-                   holding, judged_digests, link_report_pair, load_scorer, publish, publish_pair, publishing, report_generation,
-                   saved_digests,
-                   scopes, shared_publishing, staged_export, stale_cases, summarise)
+                   holding, judged_digests, link_report_pair, load_scorer, load_verified_scoring, publish, publish_pair,
+                   publishing, report_generation, saved_digests, scopes, shared_publishing, staged_export, stale_cases,
+                   summarise, verified_pipeline_sources)
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CLAUDE_CONFIG_DIR", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
@@ -174,7 +174,19 @@ def check_frozen(freeze, model):
                  f"no model call, with --own-judge {model}.")
 
 
-def judge(run, martian, model, tool, data, args, exported=None):
+def load_pipeline_steps(stage, step_sources):
+    """Load both Martian judging pipeline modules directly from their verified staged bytes
+    without adding the live checkout to `sys.path` or re-reading them from disk."""
+    dedup_name, judge_name = Path(STEP_DEDUP).name, Path(STEP_JUDGE).name
+    pkg = Path(stage) / "code_review_benchmark"
+    dedup = load_verified_module("code_review_benchmark.step2_5_dedup_candidates",
+                                 pkg / dedup_name, step_sources[dedup_name])
+    judge_comments = load_verified_module("code_review_benchmark.step3_judge_comments",
+                                          pkg / judge_name, step_sources[judge_name])
+    return dedup, judge_comments
+
+
+def judge(run, martian, model, tool, data, args, exported=None, freeze=None):
     """Group and judge the export's comments with the CLI in place of the endpoint, in the judge's
     own folder, from its provenance check to its last write. What the steps left is read under the
     judge's lock and returned: the report is built from that, not from a later read of the folder."""
@@ -189,7 +201,15 @@ def judge(run, martian, model, tool, data, args, exported=None):
         if exported is not None:
             with shared_publishing(run):
                 check_current_export(run, exported)
-        copy_golden(martian, run)
+        if freeze is None:
+            try:
+                freeze = json.loads((Path(run) / "freeze.json").read_text())
+            except (OSError, json.JSONDecodeError) as error:
+                raise ValueError(f"freeze.json cannot be read: {error}") from None
+        if exported is not None and freeze.get("benchmark_sha256") != exported.get("benchmark_sha256"):
+            raise ValueError("the freeze's benchmark digests do not match the export")
+        step_sources = verified_pipeline_sources(martian, freeze)
+        copy_golden(martian, run, freeze=freeze)
         check_model(folder, model)
         fresh = candidate_digests(data, tool)
         # What an earlier call saved for a case whose exported comments have changed since is dropped
@@ -204,15 +224,13 @@ def judge(run, martian, model, tool, data, args, exported=None):
         # judgments came from.
         publish(folder / "judge.json", json.dumps({"provider": "claude", "model": model}, indent=2) + "\n")
         # Run both stages from a private staging directory holding an immutable snapshot of `data`
-        # while symlinking this judge's folder, so a concurrent `export.py` cannot swap
-        # `benchmark_data.json` between deduplication and judging.
+        # and verified step sources while symlinking this judge's folder, so neither a concurrent
+        # `export.py` nor an edited checkout can alter inputs or step code.
         prev_cwd = os.getcwd()
-        with staged_export(run, folder, folder.name, data) as stage:
+        with staged_export(run, folder, folder.name, data, step_sources=step_sources) as stage:
             os.chdir(stage)
             try:
-                sys.path.insert(0, str(martian / "offline"))
-                import code_review_benchmark.step2_5_dedup_candidates as dedup
-                import code_review_benchmark.step3_judge_comments as judge_comments
+                dedup, judge_comments = load_pipeline_steps(stage, step_sources)
 
                 class CliDedup(dedup.DedupLLM):
                     def __init__(self):
@@ -278,18 +296,20 @@ def one_judge(freeze):
     return len(freeze.get("own_judges") or []) <= 1
 
 
-def score(run, folder, model, tool, evaluations, frozen, alone, exported):
+def score(run, folder, model, tool, evaluations, frozen, alone, exported, freeze=None):
     """The judge's scores by the benchmark's scorer, as `own-results.json` and `own-results.md` in the
     judge's folder: over the whole set, and over the overlap-free cases, by the frozen selection the
     endpoint report is read by, so that a development roster's overlap is seen to change the score or
     not to. They are read from the judgments given, as the judge or `--rescore` read them under the
-    judge's lock. A case of the export the judge left no judgment for, or skipped, is one of its
+    judge's lock. The scorer and golden-comment categories are loaded directly from verified bytes
+    pinned in the freeze. A case of the export the judge left no judgment for, or skipped, is one of its
     unjudged. Where `alone` is true (`one_judge`) the same pair is written at the run's root. Each
     pair is written under the run's report lock (`score.publishing`), each file whole: two commands
     writing reports for this run leave no page of one beside the other's counts."""
-    scorer = load_scorer(run / "martian")
-    categories = scorer._load_golden_categories(run / "martian/offline/results")
-    urls, free = scopes(run)
+    if freeze is None:
+        freeze = check_freeze(run, run / "martian")
+    scorer, categories = load_verified_scoring(run / "martian", freeze, run=run)
+    urls, free = scopes(run, freeze=freeze)
     results = {"tool": tool, "judge": {"provider": "claude", "model": model, "frozen": frozen}}
     results |= summarise(evaluations, scorer, categories, tool, urls)
     if free is None:
@@ -373,8 +393,8 @@ def main():
         if args.rescore:
             evaluations = saved(folder, args.model, data, tool, run=run, exported=exported)
         else:
-            evaluations = judge(run, run / "martian", args.model, tool, data, args, exported=exported)
-        score(run, folder, args.model, tool, evaluations, frozen, one_judge(freeze), exported)
+            evaluations = judge(run, run / "martian", args.model, tool, data, args, exported=exported, freeze=freeze)
+        score(run, folder, args.model, tool, evaluations, frozen, one_judge(freeze), exported, freeze=freeze)
 
 
 if __name__ == "__main__":

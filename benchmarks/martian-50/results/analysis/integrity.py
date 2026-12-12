@@ -75,9 +75,9 @@ if not recs and (type(reviewed) is not int or reviewed != 0):
 
 
 def usage(r):
-    return receipt_usage(r)
+    return receipt_usage(r, include_cache_write=True)
 rows = [usage(r) for r in recs]
-print("  input %d | cached %d | output %d | reasoning %d" % tuple(sum(x[i] for x in rows) for i in range(4)))
+print("  input %d | cache_read %d | cache_write %d | output %d | reasoning %d" % tuple(sum(x[i] for x in rows) for i in range(5)))
 # The cap is read from each receipt, and not fixed at twelve: a mid-tier review that reached its cap
 # of six is at the cap.
 caps = sorted({r["max_findings"] for r in recs if r.get("max_findings")})

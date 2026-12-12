@@ -851,23 +851,32 @@ def load_case_receipt(run, folder, tier, key, missing_ok=False, export=None):
         raise SystemExit(f"{folder}: receipt {tier}/receipts/{key}.json is not a JSON object")
     return rec
 
-def receipt_usage(receipt):
-    """Return `(input, cached, output, reasoning)` tokens for one receipt.
+def receipt_usage(receipt, *, include_cache_write=False):
+    """Return `(input, cached, output, reasoning)` tokens for one receipt (or
+    `(input, cached, cache_write, output, reasoning)` when `include_cache_write=True`).
 
+    Total `input` includes plain input, Claude cache writes and cache reads; `cached` counts
+    cache reads only (`cache_read_input_tokens` for Claude, `cached_input_tokens` for Codex),
+    keeping Claude `cache_creation_input_tokens` writes separate from cache reads.
     A multipass receipt sums top-level token counts into aggregate `model_usage` but keeps nested
     fields such as Claude `thinking_tokens` from its last pass only; read each pass when available."""
     passes = [p.get("model_usage") for p in receipt.get("passes") or [] if isinstance(p, dict) and p.get("model_usage")]
-    inp = cached = out = reasoning = 0
+    inp = cached = cache_write = out = reasoning = 0
     for u in passes or [receipt.get("model_usage") or {}]:
         if "cache_creation_input_tokens" in u or "cache_read_input_tokens" in u:
-            inp += u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
-            cached += u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
-            reasoning += (u.get("output_tokens_details") or {}).get("thinking_tokens", 0)
+            created = u.get("cache_creation_input_tokens") or 0
+            read = u.get("cache_read_input_tokens") or 0
+            inp += (u.get("input_tokens") or 0) + created + read
+            cached += read
+            cache_write += created
+            reasoning += (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0
         else:
-            inp += u.get("input_tokens", 0)
-            cached += u.get("cached_input_tokens", 0)
-            reasoning += u.get("reasoning_output_tokens", 0)
-        out += u.get("output_tokens", 0)
+            inp += u.get("input_tokens") or 0
+            cached += u.get("cached_input_tokens") or 0
+            reasoning += u.get("reasoning_output_tokens") or 0
+        out += u.get("output_tokens") or 0
+    if include_cache_write:
+        return inp, cached, cache_write, out, reasoning
     return inp, cached, out, reasoning
 
 

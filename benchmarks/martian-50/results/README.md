@@ -91,9 +91,10 @@ head made, and did not name the defect the golden comment names.
 **Any-of-three is not a reviewer.** Together the three find 62 of the 139 strict golden comments
 (44.6%), and would carry their false positives added together: 81 + 54 + 69.
 
-**Cost.** Sonnet read 511k input tokens (nearly all cache reads) and 65k output over 50 reviews,
-Opus 515k and 95k, Sol 1.01M input (30% cached) and 26k output. Median seconds per review: 13.3
-(Sonnet), 22.0 (Opus), 16.7 (Sol).
+**Cost.** Sonnet read 511k input tokens (80k cache reads, 432k cache writes) and 65k output over
+50 reviews, Opus 515k (83k cache reads, 432k cache writes) and 95k output, Sol 1.01M input (299k
+cache reads, 30%) and 26k output. Median seconds per review: 13.3 (Sonnet), 22.0 (Opus), 16.7
+(Sol).
 
 ## The 40,000-token runs
 
@@ -164,9 +165,11 @@ verification pass then drops 19 of Sonnet's, 5 of Opus's and 7 of Sol's. Of the 
 Sonnet's mid run lost, 18 are in a review whose verification pass dropped a finding, 1 is in a review
 held at the cap of six findings, and 14 in another.
 
-**Cost.** At 40,000 the regular tier reads 942k input tokens for Sonnet over the 50 reviews, 945k for
-Opus and 1.27M for Sol, against 511k, 515k and 1.01M at 6,000. Mid reads 2.64M, 2.63M and 3.01M: 48,
-47 and 48 of its 50 reviews make two calls, a review and a verification, and the rest one. Median
+**Cost.** At 40,000 the regular tier reads 942k input tokens for Sonnet (82k cache reads, 860k cache
+writes), 945k for Opus (86k cache reads, 860k cache writes) and 1.27M for Sol (478k cache reads),
+against 511k, 515k and 1.01M at 6,000. Mid reads 2.64M for Sonnet (247k cache reads, 2.39M cache
+writes), 2.63M for Opus (166k cache reads, 2.46M cache writes) and 3.01M for Sol (1.08M cache reads):
+48, 47 and 48 of its 50 reviews make two calls, a review and a verification, and the rest one. Median
 seconds per review at 40,000: 17.8 (Sonnet), 29.3 (Opus) and 27.1 (Sol) on the regular tier; 27.5,
 39.4 and 50.1 on mid.
 

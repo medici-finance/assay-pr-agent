@@ -25,7 +25,7 @@ def tool_of(tier, model):
     return tool_name(agent_name(tier, model))
 
 
-def reviews_digest(run, tier):
+def reviews_digest(run, tier, freeze=None):
     """What an export reads of a run's reviews: each case's findings file as it stands, by case, in
     the manifest's order, a missing one named. Every run of a configuration shares its roster, its
     golden links and its benchmark, so an export copied in from another of its runs would pass the
@@ -33,7 +33,7 @@ def reviews_digest(run, tier):
     reviews as they stood before or after the ones it was made from. The manifest is parsed from the
     bytes the freeze holds the digest of, as the scorer parses it."""
     rows = []
-    for case in frozen_json(run, run / "martian", "manifest.json"):
+    for case in frozen_json(run, run / "martian", "manifest.json", freeze=freeze):
         key = key_of(case)
         path = run / tier / "findings" / (key + ".json")
         try:
@@ -45,10 +45,10 @@ def reviews_digest(run, tier):
     return hashlib.sha256("\n".join(rows).encode()).hexdigest()
 
 
-def golden_urls(run):
+def golden_urls(run, freeze=None):
     """Each case's key in the benchmark's data, by manifest index; read from the scoring side only,
     from the bytes the freeze holds the digest of."""
-    return {row["index"]: row["golden_url"] for row in frozen_json(run, run / "martian", "golden.json")}
+    return {row["index"]: row["golden_url"] for row in frozen_json(run, run / "martian", "golden.json", freeze=freeze)}
 
 
 def verified_pin(run, freeze):
@@ -86,7 +86,7 @@ def benchmark_data(run, published, golden, tier, model, complete=True, freeze=No
             raise ValueError(f"freeze.json cannot be read: {error}") from None
     pin = verified_pin(run, freeze)
     data, states, missing, digest_rows = {}, {}, [], []
-    for case in frozen_json(run, run / "martian", "manifest.json"):
+    for case in frozen_json(run, run / "martian", "manifest.json", freeze=freeze):
         entry = published[golden[case["index"]]]
         key = key_of(case)
         path = run / tier / "findings" / (key + ".json")
@@ -131,11 +131,11 @@ def main():
     # scorer looked, is refused as one changed before the check is.
     try:
         freeze = check_freeze(run, run / "martian")
-        published = frozen_json(run, run / "martian", BENCHMARK_DATA)
+        published = frozen_json(run, run / "martian", BENCHMARK_DATA, freeze=freeze)
         # Compute reviews_sha256 from the exact candidate bytes verified and exported, then compare
         # against the live files under the publication lock so a swap-and-restore cannot slip through.
         tool, data, states, reviews = benchmark_data(
-            run, published, golden_urls(run), freeze["tier"], freeze["reviewer"]["model"],
+            run, published, golden_urls(run, freeze=freeze), freeze["tier"], freeze["reviewer"]["model"],
             complete=not args.allow_incomplete, freeze=freeze, return_digest=True,
         )
     except (ValueError, KeyError, OSError, json.JSONDecodeError) as error:
@@ -168,7 +168,6 @@ def main():
         try:
             fresh = check_freeze(run, run / "martian")
             verified_pin(run, fresh)
-            fresh_reviews = reviews_digest(run, freeze["tier"])
         except (ValueError, KeyError, OSError, json.JSONDecodeError) as error:
             sys.exit(f"cannot export this run: {error}")
         keys = ("manifest_sha256", "golden_sha256", "benchmark_sha256", "tier", "max_input_tokens",
@@ -176,6 +175,10 @@ def main():
         if any(fresh.get(k) != freeze.get(k) for k in keys):
             sys.exit("cannot export this run: the freeze changed while this export was being built; "
                      "nothing was written. Run export.py again.")
+        try:
+            fresh_reviews = reviews_digest(run, freeze["tier"], freeze=freeze)
+        except (ValueError, KeyError, OSError, json.JSONDecodeError) as error:
+            sys.exit(f"cannot export this run: {error}")
         if fresh_reviews != reviews:
             sys.exit("cannot export this run: the run's reviews changed while this export was being built; "
                      "nothing was written. Run export.py again.")

@@ -178,21 +178,26 @@ def _review(index):
         worktree_started = False
         try:
             with repo_cache_lock(cache_dir, slug):
-                if stop.is_set():
-                    return
-                cached = (cache / "HEAD").exists() and (cache / "objects").is_dir()
-                if not cached:
-                    cache.mkdir(parents=True, exist_ok=True)
-                    git("init", "--bare", "-q")
-                else:
-                    git("worktree", "prune", check=False)
-                fetch(git, case, cached=cached)
-                git("merge-base", base, head)
-                worktree_started = True
-                git("worktree", "add", "-q", "--detach", str(repo), head)
-                # Pre-fault blobs for files changed between merge-base and head into the shared cache
-                # while holding the per-repo lock, so parallel reviews need no extra promisor fetches.
-                git("diff", "--numstat", f"{base}...{head}", check=False)
+                try:
+                    if stop.is_set():
+                        return
+                    cached = (cache / "HEAD").exists() and (cache / "objects").is_dir()
+                    if not cached:
+                        cache.mkdir(parents=True, exist_ok=True)
+                        git("init", "--bare", "-q")
+                    else:
+                        git("worktree", "prune", check=False)
+                    fetch(git, case, cached=cached)
+                    git("merge-base", base, head)
+                    worktree_started = True
+                    git("worktree", "add", "-q", "--detach", str(repo), head)
+                    # Pre-fault blobs for files changed between merge-base and head into the shared cache
+                    # while holding the per-repo lock, so parallel reviews need no extra promisor fetches.
+                    git("diff", "--numstat", f"{base}...{head}", check=False)
+                except BaseException:
+                    # Set `stop` before releasing the cache lock and before `finally` worktree cleanup runs.
+                    stop.set()
+                    raise
             if stop.is_set():
                 return
             within = f" within {limit} tokens" if limit is not None else ""
@@ -210,6 +215,11 @@ def _review(index):
             if code:
                 stop.set()
                 raise RuntimeError(f"case {index} failed; see its attempt under {tier}/attempts")
+        except BaseException:
+            # Ensure `stop` is set before `finally` cleanup (e.g. cache lock / git worktree remove)
+            # so another worker cannot start a paid review while cleanup waits.
+            stop.set()
+            raise
         finally:
             if worktree_started and (repo / ".git").exists():
                 # Use subprocess.run directly so cleanup still runs after procgroup.stop_all() and

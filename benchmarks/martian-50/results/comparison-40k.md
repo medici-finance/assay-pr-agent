@@ -79,11 +79,11 @@ strict golden comments in play: 139
   any of the 3 reviewers: 97/139 = 69.8% strict recall; it would also carry their false positives added together (110 + 68 + 117)
 
 ## E. Tokens and time per review (from the receipts)
-   Each CLI reports usage in its own shape: Claude splits input into plain, cache-write and cache-read; Codex reports input with a cached part.
-reviewer                     input      cached    output  thinking  calls   elapsed  median s
-Sonnet 5.5                 941,603     941,503    83,162    14,939     50      994s     17.8s
-Opus                       945,214     945,114   130,392    70,617     50     1600s     29.3s
-Sol 6.2                  1,265,012     478,208    42,000     4,675     50     1513s     27.1s
+   Each CLI reports usage in its own shape: Claude splits input into plain, cache-write and cache-read; Codex reports input with a cached part (cache write is 0 where not split out).
+reviewer                     input  cache read cache write    output  thinking  calls   elapsed  median s
+Sonnet 5.5                 941,603      81,750     859,753    83,162    14,939     50      994s     17.8s
+Opus                       945,214      85,550     859,564   130,392    70,617     50     1600s     29.3s
+Sol 6.2                  1,265,012     478,208           0    42,000     4,675     50     1513s     27.1s
 
 ## F. Degradation
    The prompt limit is the run's; a higher tier spends a budget that is a multiple of it.
@@ -163,11 +163,11 @@ strict golden comments in play: 139
   any of the 3 reviewers: 94/139 = 67.6% strict recall; it would also carry their false positives added together (64 + 57 + 119)
 
 ## E. Tokens and time per review (from the receipts)
-   Each CLI reports usage in its own shape: Claude splits input into plain, cache-write and cache-read; Codex reports input with a cached part.
-reviewer                     input      cached    output  thinking  calls   elapsed  median s
-Sonnet 5.5               2,639,460   2,639,264   152,576    55,296     98     1429s     27.5s
-Opus                     2,630,480   2,630,286   188,335    86,678     97     1961s     39.4s
-Sol 6.2                  3,014,600   1,076,608    75,204     6,611     98     2570s     50.1s
+   Each CLI reports usage in its own shape: Claude splits input into plain, cache-write and cache-read; Codex reports input with a cached part (cache write is 0 where not split out).
+reviewer                     input  cache read cache write    output  thinking  calls   elapsed  median s
+Sonnet 5.5               2,639,460     246,886   2,392,378   152,576    55,296     98     1429s     27.5s
+Opus                     2,630,480     165,967   2,464,319   188,335    86,678     97     1961s     39.4s
+Sol 6.2                  3,014,600   1,076,608           0    75,204     6,611     98     2570s     50.1s
 
 ## F. Degradation
    The prompt limit is the run's; a higher tier spends a budget that is a multiple of it.
@@ -269,16 +269,16 @@ Sol 6.2              13      27        (8, 17, 19)        (9, 16, 18)      1    
    none: no case has two reviews alike in size and coverage in these runs
 
 ## E. Tokens and time per review, from the receipts
-configuration      reviewer         input     cached   output  calls median s  p90 s total h  attempts  refused
-6,000 regular      Sonnet 5.5     511,434    511,334   65,348     50     13.3     20    0.19        50        0
-6,000 regular      Opus           515,039    514,939   95,005     50     22.0     30    0.30        50        0
-6,000 regular      Sol 6.2      1,010,414    299,008   26,351     50     16.7     31    0.26        50        0
-40,000 regular     Sonnet 5.5     941,603    941,503   83,162     50     17.8     28    0.28        50        0
-40,000 regular     Opus           945,214    945,114  130,392     50     29.3     51    0.44        50        0
-40,000 regular     Sol 6.2      1,265,012    478,208   42,000     50     27.1     56    0.42        50        0
-40,000 mid         Sonnet 5.5   2,639,460  2,639,264  152,576     98     27.5     41    0.40        53        3
-40,000 mid         Opus         2,630,480  2,630,286  188,335     97     39.4     60    0.54        50        0
-40,000 mid         Sol 6.2      3,014,600  1,076,608   75,204     98     50.1     74    0.71        50        0
+configuration      reviewer         input cache read cache write   output  calls median s  p90 s total h  attempts  refused
+6,000 regular      Sonnet 5.5     511,434     79,778     431,556   65,348     50     13.3     20    0.19        50        0
+6,000 regular      Opus           515,039     83,426     431,513   95,005     50     22.0     30    0.30        50        0
+6,000 regular      Sol 6.2      1,010,414    299,008           0   26,351     50     16.7     31    0.26        50        0
+40,000 regular     Sonnet 5.5     941,603     81,750     859,753   83,162     50     17.8     28    0.28        50        0
+40,000 regular     Opus           945,214     85,550     859,564  130,392     50     29.3     51    0.44        50        0
+40,000 regular     Sol 6.2      1,265,012    478,208           0   42,000     50     27.1     56    0.42        50        0
+40,000 mid         Sonnet 5.5   2,639,460    246,886   2,392,378  152,576     98     27.5     41    0.40        53        3
+40,000 mid         Opus         2,630,480    165,967   2,464,319  188,335     97     39.4     60    0.54        50        0
+40,000 mid         Sol 6.2      3,014,600  1,076,608           0   75,204     98     50.1     74    0.71        50        0
 
 ## F. The mid tier's own steps, beside its baseline (receipts)
    The mid tier asks for surrounding code and call sites beside the change, caps a review at six findings, and verifies

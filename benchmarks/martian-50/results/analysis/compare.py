@@ -227,18 +227,18 @@ print(f"  any of the {len(LABELS)} reviewers: {len(union)}/{len(inplay)} = {pct(
       f"it would also carry their false positives added together ({' + '.join(str(fps[l]) for l in LABELS)})")
 
 print("\n## E. Tokens and time per review (from the receipts)")
-print("   Each CLI reports usage in its own shape: Claude splits input into plain, cache-write and cache-read; Codex reports input with a cached part.")
-print(f"{'reviewer':<22} {'input':>11} {'cached':>11} {'output':>9} {'thinking':>9} {'calls':>6} {'elapsed':>9} {'median s':>9}")
+print("   Each CLI reports usage in its own shape: Claude splits input into plain, cache-write and cache-read; Codex reports input with a cached part (cache write is 0 where not split out).")
+print(f"{'reviewer':<22} {'input':>11} {'cache read':>11} {'cache write':>11} {'output':>9} {'thinking':>9} {'calls':>6} {'elapsed':>9} {'median s':>9}")
 for label in LABELS:
     rec = list(data[label]["receipts"].values())
-    rows = [receipt_usage(r) for r in rec]
-    inp, cached, out, thinking = (sum(x[i] for x in rows) for i in range(4))
+    rows = [receipt_usage(r, include_cache_write=True) for r in rec]
+    inp, cache_read, cache_write, out, thinking = (sum(x[i] for x in rows) for i in range(5))
     calls = sum(r.get("model_invocations", 0) for r in rec)
     secs = [(r.get("benchmark") or {}).get("elapsed_seconds") for r in rec]
     secs = [s for s in secs if isinstance(s, (int, float)) and not isinstance(s, bool)]
     elapsed_s = f"{sum(secs):>8.0f}s" if secs else f"{'n/a':>9}"
     median_s = f"{statistics.median(secs):>8.1f}s" if secs else f"{'n/a':>9}"
-    print(f"{label:<22} {inp:>11,} {cached:>11,} {out:>9,} {thinking:>9,} {calls:>6} {elapsed_s} {median_s}")
+    print(f"{label:<22} {inp:>11,} {cache_read:>11,} {cache_write:>11,} {out:>9,} {thinking:>9,} {calls:>6} {elapsed_s} {median_s}")
 
 print("\n## F. Degradation")
 print("   The prompt limit is the run's; a higher tier spends a budget that is a multiple of it.")

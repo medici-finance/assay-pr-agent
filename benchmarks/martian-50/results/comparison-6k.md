@@ -61,11 +61,11 @@ strict golden comments in play: 139
   any of the 3 reviewers: 62/139 = 44.6% strict recall; it would also carry their false positives added together (81 + 54 + 69)
 
 ## E. Tokens and time per review (from the receipts)
-   Each CLI reports usage in its own shape: Claude splits input into plain, cache-write and cache-read; Codex reports input with a cached part.
-reviewer                     input      cached    output  thinking  calls   elapsed  median s
-Sonnet 5.5                 511,434     511,334    65,348    17,464     50      695s     13.3s
-Opus                       515,039     514,939    95,005    50,970     50     1069s     22.0s
-Sol 6.2                  1,010,414     299,008    26,351     3,864     50      919s     16.7s
+   Each CLI reports usage in its own shape: Claude splits input into plain, cache-write and cache-read; Codex reports input with a cached part (cache write is 0 where not split out).
+reviewer                     input  cache read cache write    output  thinking  calls   elapsed  median s
+Sonnet 5.5                 511,434      79,778     431,556    65,348    17,464     50      695s     13.3s
+Opus                       515,039      83,426     431,513    95,005    50,970     50     1069s     22.0s
+Sol 6.2                  1,010,414     299,008           0    26,351     3,864     50      919s     16.7s
 
 ## F. Degradation
    The prompt limit is the run's; a higher tier spends a budget that is a multiple of it.

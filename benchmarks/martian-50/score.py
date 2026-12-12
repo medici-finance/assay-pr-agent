@@ -12,7 +12,12 @@ import sys
 import tempfile
 import threading
 from export import golden_urls, reviews_digest, tool_of
-from roster import (BENCHMARK_DATA, PULL, REPORTS as REPORTS, check_freeze, frozen_json, judge_names, link_report_pair as link_report_pair, publish as publish, publish_pair, published_evaluations_file, publishing, read_report_pair as read_report_pair, report_generation, shared_publishing, verify_report_pair as verify_report_pair)
+from roster import (BENCHMARK_DATA, GOLDEN_COMMENTS_DIR, PULL, REPORTS as REPORTS, SCORE_PROFILES, STEP_DEDUP, STEP_JUDGE,
+                    check_freeze, frozen_benchmark_bytes, frozen_benchmark_directory, frozen_json, judge_names,
+                    link_report_pair as link_report_pair, load_verified_module, parse_golden_categories,
+                    publish as publish, publish_pair, published_evaluations_file, publishing,
+                    read_report_pair as read_report_pair, report_generation, shared_publishing,
+                    verify_report_pair as verify_report_pair)
 
 PROFILES = ("strict", "core", "all")
 # The pipeline steps a tool with discrete findings still goes through: grouping duplicates, then judging.
@@ -74,12 +79,31 @@ def forget_stale(folder, saved, fresh, tool):
             publish(path, json.dumps(state, indent=2))
 
 
-def load_scorer(martian):
-    """The benchmark's own scorer, read from the pinned checkout."""
-    spec = importlib.util.spec_from_file_location("martian_score_profiles", martian / "offline/analysis/score_profiles.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def load_scorer(martian, freeze=None):
+    """The benchmark's own scorer, executed from verified bytes when `freeze` is supplied."""
+    path = Path(martian) / SCORE_PROFILES
+    raw = frozen_benchmark_bytes(martian, SCORE_PROFILES, freeze) if freeze is not None else path.read_bytes()
+    return load_verified_module("martian_score_profiles", path, raw)
+
+
+def load_verified_scoring(martian, freeze, benchmark_data=None, *, run=None):
+    """Load `score_profiles.py` and golden comment categories directly from single-read bytes
+    verified against `freeze['benchmark_sha256']`, never re-reading either from disk after
+    validation. Falls back to verified `benchmark_data` only if `golden_comments` yields none."""
+    scorer = load_scorer(martian, freeze=freeze)
+    entries = frozen_benchmark_directory(martian, GOLDEN_COMMENTS_DIR, freeze)
+    categories = parse_golden_categories(entries, benchmark_data=benchmark_data)
+    if not categories and benchmark_data is None and run is not None:
+        categories = parse_golden_categories((), benchmark_data=frozen_json(run, martian, BENCHMARK_DATA, freeze=freeze))
+    return scorer, categories
+
+
+def verified_pipeline_sources(martian, freeze):
+    """Read and verify both benchmark judging pipeline step files once against `freeze['benchmark_sha256']`."""
+    return {
+        Path(STEP_DEDUP).name: frozen_benchmark_bytes(martian, STEP_DEDUP, freeze),
+        Path(STEP_JUDGE).name: frozen_benchmark_bytes(martian, STEP_JUDGE, freeze),
+    }
 
 
 def judge_env(model):
@@ -156,7 +180,10 @@ def replace(source, target, staging):
     each; another judge scanning `golden_comments` for unexpected files never sees a staging file
     there, and an interrupted copy leaves none behind to block a retry. A file that is the benchmark's
     already is not written again."""
-    fresh = source.read_bytes()
+    _replace_bytes(source.read_bytes(), target, staging)
+
+
+def _replace_bytes(fresh, target, staging):
     if target.exists() and target.read_bytes() == fresh:
         return
     staging.mkdir(parents=True, exist_ok=True)
@@ -171,7 +198,7 @@ def replace(source, target, staging):
         raise
 
 
-def copy_golden(martian, run):
+def copy_golden(martian, run, freeze=None):
     """The pinned benchmark's golden comments in the run's scoring directory, where the pipeline's
     steps read them and take their categories from. The copy is the benchmark's and nothing else: a
     file left there by an earlier scoring, of another benchmark's, would be judged and scored with
@@ -181,17 +208,28 @@ def copy_golden(martian, run):
     open a file as the other writes it, and reads the benchmark's file whole, or an earlier whole copy
     of it, never one truncated for the copying; and neither judge sees the other's temporary file when
     checking for unexpected golden files."""
-    source, target = Path(martian) / "offline/golden_comments", Path(run) / "scoring/golden_comments"
+    source, target = Path(martian) / GOLDEN_COMMENTS_DIR, Path(run) / "scoring/golden_comments"
     staging = Path(run) / "scoring/.golden-staging"
     if target.exists() and not target.is_dir():
         sys.exit(f"{target} is not a directory, where the pipeline reads the benchmark's golden comments. Move it aside and run "
                  f"this again.")
-    if not (target.exists() and target.resolve() == source.resolve()):
-        for here, _, names in os.walk(source):
-            (target / Path(here).relative_to(source)).mkdir(parents=True, exist_ok=True)
-            for name in sorted(names):
-                replace(Path(here) / name, target / Path(here).relative_to(source) / name, staging)
-    extra = sorted(path.name for path in target.iterdir() if not (source / path.name).exists())
+    if freeze is not None:
+        entries = frozen_benchmark_directory(martian, GOLDEN_COMMENTS_DIR, freeze)
+        target.mkdir(parents=True, exist_ok=True)
+        if target.resolve() != source.resolve():
+            for rel, raw in entries:
+                dest = target / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                _replace_bytes(raw, dest, staging)
+        allowed_top = {rel.parts[0] for rel, _ in entries}
+        extra = sorted(path.name for path in target.iterdir() if path.name not in allowed_top)
+    else:
+        if not (target.exists() and target.resolve() == source.resolve()):
+            for here, _, names in os.walk(source):
+                (target / Path(here).relative_to(source)).mkdir(parents=True, exist_ok=True)
+                for name in sorted(names):
+                    replace(Path(here) / name, target / Path(here).relative_to(source) / name, staging)
+        extra = sorted(path.name for path in target.iterdir() if not (source / path.name).exists())
     if extra:
         sys.exit(f"the run's scoring directory holds golden comment files that the pinned benchmark does not, which would be "
                  f"judged and scored with its own: {', '.join(extra)}. Remove {target} and run this again to have it written "
@@ -259,7 +297,8 @@ def check_current_export(run, exported):
                  "Score the current export instead.")
     if exported.get("reviews_sha256") and exported.get("tier") and (run / "freeze.json").exists():
         try:
-            current_reviews = reviews_digest(run, exported["tier"])
+            current_reviews = reviews_digest(run, exported["tier"],
+                                             freeze=exported if "manifest_sha256" in exported else None)
         except (OSError, ValueError, KeyError, json.JSONDecodeError):
             sys.exit("the run's reviews or freeze changed while this run was being scored; nothing was replaced. "
                      "Run export.py and score the current export instead.")
@@ -268,15 +307,17 @@ def check_current_export(run, exported):
                      "Run export.py and score the current export instead.")
 
 
-def scopes(run):
+def scopes(run, freeze=None):
     """The run's cases, and those of them that no development roster named (or None when no
     development roster was checked): the frozen selection the endpoint report is read by, so that our
     own judge's report is read by the same one. The overlap check, the manifest and the golden links
     are parsed from the bytes the freeze holds digests of."""
     run = Path(run)
-    overlap = frozen_json(run, run / "martian", "overlap.json")
-    golden = golden_urls(run)
-    cases = [golden[case["index"]] for case in frozen_json(run, run / "martian", "manifest.json")]
+    if freeze is None:
+        freeze = json.loads((run / "freeze.json").read_text())
+    overlap = frozen_json(run, run / "martian", "overlap.json", freeze=freeze)
+    golden = golden_urls(run, freeze=freeze)
+    cases = [golden[case["index"]] for case in frozen_json(run, run / "martian", "manifest.json", freeze=freeze)]
     rosters = overlap.get("rosters") or []
     if overlap.get("checked") is False or not rosters:
         return cases, None
@@ -285,10 +326,11 @@ def scopes(run):
 
 
 @contextlib.contextmanager
-def staged_export(run, folder, name, data):
-    """Stage an immutable snapshot of the verified export `data` in a private temporary directory
-    under `scoring/` while routing the judge folder directly to `folder`, so a concurrent `export.py`
-    cannot replace `benchmark_data.json` between deduplication and judging."""
+def staged_export(run, folder, name, data, step_sources=None):
+    """Stage an immutable snapshot of the verified export `data` (and verified benchmark pipeline
+    step sources when supplied) in a private temporary directory under `scoring/` while routing the
+    judge folder directly to `folder`, so a concurrent `export.py` or checkout edit cannot alter
+    inputs or step code between deduplication and judging."""
     scoring = Path(run).resolve() / "scoring"
     scoring.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scoring, prefix=f".stage-{name}-") as tmp:
@@ -296,6 +338,12 @@ def staged_export(run, folder, name, data):
         (stage / "results").mkdir()
         (stage / "results/benchmark_data.json").write_text(json.dumps(data, indent=2) + "\n")
         (stage / "results" / name).symlink_to(Path(folder).resolve())
+        if step_sources:
+            pkg = stage / "code_review_benchmark"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_bytes(b"")
+            for filename, raw in step_sources.items():
+                (pkg / filename).write_bytes(raw)
         golden = scoring / "golden_comments"
         if golden.exists():
             (stage / "golden_comments").symlink_to(golden)
@@ -305,7 +353,7 @@ def staged_export(run, folder, name, data):
         yield stage
 
 
-def judge(run, martian, model, tool, data, exported=None):
+def judge(run, martian, model, tool, data, exported=None, freeze=None):
     """Run the pipeline's two steps for one judge model over the export's data as it was checked; it
     resumes from what an earlier run judged. A child runs from the run's scoring directory, so no path
     built from it can be relative. Each step is given the lock's open file and holds the lock while it
@@ -326,7 +374,12 @@ def judge(run, martian, model, tool, data, exported=None):
         if exported is not None:
             with shared_publishing(run):
                 check_current_export(run, exported)
-        copy_golden(martian, run)
+        if freeze is None and (run / "freeze.json").exists():
+            freeze = json.loads((run / "freeze.json").read_text())
+        if exported is not None and freeze is not None and freeze.get("benchmark_sha256") != exported.get("benchmark_sha256"):
+            raise ValueError("the freeze's benchmark digests do not match the export")
+        step_sources = verified_pipeline_sources(martian, freeze) if freeze is not None else None
+        copy_golden(martian, run, freeze=freeze)
         check_endpoint(folder, model, base)
         fresh = candidate_digests(data, tool)
         forget_stale(folder, saved_digests(folder), fresh, tool)
@@ -337,14 +390,15 @@ def judge(run, martian, model, tool, data, exported=None):
         # judgments came from.
         publish(folder / "judge.json", json.dumps({"model": model, "base_url": base}, indent=2) + "\n")
         python = martian / "offline/.venv/bin/python"
-        with staged_export(run, folder, name, data) as stage:
+        with staged_export(run, folder, name, data, step_sources=step_sources) as stage:
             with (run / "scoring" / f"{name}.log").open("a") as log:
                 for step in STEPS:
                     subprocess.run([str(python), "-m", step, "--tool", tool], cwd=stage, env=judge_env(model),
                                    stdout=log, stderr=subprocess.STDOUT, check=True, pass_fds=(lock.fileno(),))
-        state = json.loads((folder / "evaluations.json").read_text())
+        eval_bytes = (folder / "evaluations.json").read_bytes()
+        state = json.loads(eval_bytes)
         publish(folder / "judged.json", json.dumps(judged_digests(folder, fresh, tool), indent=2) + "\n")
-        return state, {"model": model, "base_url": base}
+        return state, {"model": model, "base_url": base, "evaluations_sha256": hashlib.sha256(eval_bytes).hexdigest()}
 
 
 def rescored(folder, model, data, tool, run=None, exported=None, locks=None):
@@ -366,12 +420,14 @@ def rescored(folder, model, data, tool, run=None, exported=None, locks=None):
         path = folder / "evaluations.json"
         if not path.exists():
             return None
-        state = json.loads(path.read_text())
+        eval_bytes = path.read_bytes()
+        state = json.loads(eval_bytes)
         stale = stale_cases(state, saved_digests(folder), candidate_digests(data, tool), tool)
         if stale:
             sys.exit(f"{model} judged {len(stale)} of this export's cases as they were in another export. "
                      "Run score.py without --rescore to judge those cases again.")
-        return state, json.loads((folder / "judge.json").read_text())
+        recorded = json.loads((folder / "judge.json").read_text())
+        return state, dict(recorded, evaluations_sha256=hashlib.sha256(eval_bytes).hexdigest())
 
 
 def summarise(evaluations, scorer, categories, tool, urls):
@@ -506,16 +562,16 @@ def published_core(martian, name, scorer, categories, recorded, copies=None, ben
     return annotated, None
 
 
-def results_for(run, martian, tool, models, exported, states):
+def results_for(run, martian, tool, models, exported, states, freeze=None):
     """The report, read by the export's record as it was checked, by each judge's judgments as they
-    were read under the judge's lock, and by the golden comments' categories of the pinned benchmark,
-    which the freeze has verified. `states` holds each judge's judgments and the endpoint they came
-    from by the judge's folder name, or None where the judge was not scored."""
-    freeze = check_freeze(run, martian)
-    benchmark_data = frozen_json(run, martian, BENCHMARK_DATA)
-    scorer = load_scorer(martian)
-    categories = scorer._load_golden_categories(martian / "offline/results")
-    urls, free = scopes(run)
+    were read under the judge's lock, and by the scorer and golden-comment categories loaded directly
+    from verified bytes pinned in the freeze. `states` holds each judge's judgments and the endpoint
+    metadata they came from by the judge's folder name, or None where the judge was not scored."""
+    if freeze is None:
+        freeze = check_freeze(run, martian)
+    benchmark_data = frozen_json(run, martian, BENCHMARK_DATA, freeze=freeze)
+    scorer, categories = load_verified_scoring(martian, freeze, benchmark_data=benchmark_data)
+    urls, free = scopes(run, freeze=freeze)
     judges = {}
     for model, name in zip(models, judge_names(models)):
         if states.get(name) is None:
@@ -532,6 +588,9 @@ def results_for(run, martian, tool, models, exported, states):
         row = {"model": model, "scored": True, "endpoint": recorded.get("base_url"),
                "all_cases": summarise(evaluations, scorer, categories, tool, urls),
                "published_core": published}
+        eval_sha = recorded.get("evaluations_sha256") if isinstance(recorded, dict) else None
+        if isinstance(eval_sha, str) and eval_sha:
+            row["evaluations_sha256"] = eval_sha
         if free is not None:
             row["overlap_free"] = summarise(evaluations, scorer, categories, tool, free)
         if omitted:
@@ -574,15 +633,18 @@ def merge_existing_judges(run, results, freeze, selected_names):
             prev_row = prev["judges"].get(name)
             folder = Path(run) / "scoring/results" / name
             endpoint = prev_row.get("endpoint") if isinstance(prev_row, dict) else None
+            eval_sha = prev_row.get("evaluations_sha256") if isinstance(prev_row, dict) else None
             if (isinstance(prev_row, dict) and prev_row.get("model") == model
                     and prev_row.get("scored") is True
                     and isinstance(endpoint, str) and endpoint
-                    and (folder / "evaluations.json").exists()):
+                    and isinstance(eval_sha, str) and eval_sha):
                 try:
+                    live_eval_sha = hashlib.sha256((folder / "evaluations.json").read_bytes()).hexdigest()
                     recorded = json.loads((folder / "judge.json").read_bytes())
                 except (OSError, json.JSONDecodeError):
-                    recorded = None
-                if (isinstance(recorded, dict) and recorded.get("model") == model
+                    live_eval_sha, recorded = None, None
+                if (live_eval_sha == eval_sha
+                        and isinstance(recorded, dict) and recorded.get("model") == model
                         and recorded.get("base_url") == endpoint and "provider" not in recorded):
                     merged[name] = prev_row
     return dict(results, judges=merged)
@@ -668,7 +730,7 @@ def checked_export(run, freeze):
         # the same four and still review differently, so the export is bound to this run's reviews as they
         # stand: one copied in from another run, with its data, one made before the run's last review, and
         # one from before the digest was recorded are each refused.
-        if exported.get("reviews_sha256") != reviews_digest(run, freeze["tier"]):
+        if exported.get("reviews_sha256") != reviews_digest(run, freeze["tier"], freeze=freeze):
             sys.exit("the export was not made from this run's reviews as they stand, as one copied in from another run "
                      "or made before the run's last review; run export.py again")
     data = json.loads(data)
@@ -710,8 +772,8 @@ def main():
                 # beside the export's counts, and our own judge's under an endpoint judge's name.
                 states[name] = rescored(run / "scoring/results" / name, model, data, tool, run=run, exported=exported, locks=locks)
             else:
-                states[name] = judge(run, martian, model, tool, data, exported=exported)
-        results = results_for(run, martian, tool, models, exported, states)
+                states[name] = judge(run, martian, model, tool, data, exported=exported, freeze=freeze)
+        results = results_for(run, martian, tool, models, exported, states, freeze=freeze)
         # Both files share a deterministic generation ID and are switched together through one atomic
         # generation symlink under the run's publication lock, so an interruption or concurrent reader
         # never sees a new results.json paired with a previous results.md. Under that lock, a filtered
