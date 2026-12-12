@@ -19,6 +19,7 @@ scores, and the same pair is at the run's root where the run froze at most one s
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,10 @@ from score import (SAVED, candidates, candidate_digests, check_current_export, c
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CLAUDE_CONFIG_DIR", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
+
+
+class _Evaluations(dict):
+    """Parsed evaluations dict carrying the SHA-256 of the exact `evaluations.json` bytes read."""
 
 
 def environment():
@@ -259,7 +264,9 @@ def judge(run, martian, model, tool, data, args, exported=None, freeze=None):
                         judge_comments.BENCHMARK_DATA_FILE = prev_bd
             finally:
                 os.chdir(prev_cwd)
-        state = json.loads((folder / "evaluations.json").read_text())
+        eval_bytes = (folder / "evaluations.json").read_bytes()
+        state = _Evaluations(json.loads(eval_bytes))
+        state.sha256 = hashlib.sha256(eval_bytes).hexdigest()
         publish(folder / "judged.json", json.dumps(judged_digests(folder, fresh, tool), indent=2) + "\n")
         return state
 
@@ -279,7 +286,9 @@ def saved(folder, model, data, tool, run=None, exported=None):
         path = folder / "evaluations.json"
         if not path.exists():
             sys.exit(f"this run holds no judgments of {model} to score; run own_judge.py without --rescore to judge it")
-        evaluations = json.loads(path.read_text())
+        eval_bytes = path.read_bytes()
+        evaluations = _Evaluations(json.loads(eval_bytes))
+        evaluations.sha256 = hashlib.sha256(eval_bytes).hexdigest()
         # Saved judgments are reused unread. One made for another export of its case would be scored
         # beside the export's counts.
         stale = stale_cases(evaluations, saved_digests(folder), candidate_digests(data, tool), tool)
@@ -297,12 +306,13 @@ def one_judge(freeze):
     return len(freeze.get("own_judges") or []) <= 1
 
 
-def score(run, folder, model, tool, evaluations, frozen, alone, exported, freeze=None):
+def score(run, folder, model, tool, evaluations, frozen, alone, exported, freeze=None, evaluations_sha256=None):
     """The judge's scores by the benchmark's scorer, as `own-results.json` and `own-results.md` in the
     judge's folder: over the whole set, and over the overlap-free cases, by the frozen selection the
     endpoint report is read by, so that a development roster's overlap is seen to change the score or
     not to. They are read from the judgments given, as the judge or `--rescore` read them under the
-    judge's lock. The scorer and golden-comment categories are loaded directly from verified bytes
+    judge's lock, and bound to `export_digests` (`data_sha256`, `reviews_sha256`) and
+    `evaluations_sha256`. The scorer and golden-comment categories are loaded directly from verified bytes
     pinned in the freeze. A case of the export the judge left no judgment for, or skipped, is one of its
     unjudged. Where `alone` is true (`one_judge`) the same pair is written at the run's root. Each
     pair is written under the run's report lock (`score.publishing`), each file whole: two commands
@@ -311,7 +321,16 @@ def score(run, folder, model, tool, evaluations, frozen, alone, exported, freeze
         freeze = check_freeze(run, run / "martian")
     scorer, categories = load_verified_scoring(run / "martian", freeze, run=run)
     urls, free = scopes(run, freeze=freeze)
-    results = {"tool": tool, "judge": {"provider": "claude", "model": model, "frozen": frozen}}
+    eval_sha = evaluations_sha256 if evaluations_sha256 is not None else getattr(evaluations, "sha256", None)
+    if eval_sha is None and (folder / "evaluations.json").exists():
+        eval_sha = hashlib.sha256((folder / "evaluations.json").read_bytes()).hexdigest()
+    results = {
+        "tool": tool,
+        "judge": {"provider": "claude", "model": model, "frozen": frozen},
+        "export_digests": {"data_sha256": exported.get("data_sha256"), "reviews_sha256": exported.get("reviews_sha256")},
+    }
+    if eval_sha is not None:
+        results["evaluations_sha256"] = eval_sha
     results |= summarise(evaluations, scorer, categories, tool, urls)
     if free is None:
         results |= {"overlap_checked": False, "overlap_free_cases": None}
@@ -402,7 +421,8 @@ def main():
             evaluations = saved(folder, args.model, data, tool, run=run, exported=exported)
         else:
             evaluations = judge(run, run / "martian", args.model, tool, data, args, exported=exported, freeze=freeze)
-        score(run, folder, args.model, tool, evaluations, frozen, one_judge(freeze), exported, freeze=freeze)
+        score(run, folder, args.model, tool, evaluations, frozen, one_judge(freeze), exported, freeze=freeze,
+              evaluations_sha256=getattr(evaluations, "sha256", None))
 
 
 if __name__ == "__main__":

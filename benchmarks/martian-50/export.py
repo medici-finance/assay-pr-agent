@@ -52,13 +52,19 @@ def golden_urls(run, freeze=None):
 
 
 def verified_pin(run, freeze):
-    """Read `assay-pin.json` and require its pinned commit (and tag, when frozen) to match `freeze`,
-    so replacement review artifacts and a replacement pin from another Assay revision are never
-    verified under the replacement pin and then labeled with the freeze's commit."""
+    """Read `assay-pin.json` once and require its bytes digest (when frozen), pinned commit, and
+    tag (when frozen) to match `freeze`, so replacement review artifacts and a replacement pin from
+    another Assay revision are never verified under the replacement pin and then labeled with the
+    freeze's commit."""
     try:
-        pin = json.loads((run / "assay-pin.json").read_text())
+        pin_bytes = (run / "assay-pin.json").read_bytes()
+        pin = json.loads(pin_bytes)
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"assay-pin.json cannot be read: {error}") from None
+    if not isinstance(pin, dict):
+        raise ValueError("assay-pin.json must be a JSON object")
+    if "assay_pin_sha256" in freeze and hashlib.sha256(pin_bytes).hexdigest() != freeze["assay_pin_sha256"]:
+        raise ValueError("assay-pin.json bytes differ from the freeze's assay_pin_sha256")
     if pin.get("commit") != freeze.get("assay_commit"):
         raise ValueError(f"assay-pin.json pins {pin.get('commit')!r}, not the frozen Assay revision "
                          f"{freeze.get('assay_commit')!r}")

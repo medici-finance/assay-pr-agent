@@ -20,7 +20,7 @@ import os
 import statistics
 from collections import Counter
 
-from checks import (case_url, default_runs_dir, load_verified_judgments, parse_labeled_args, receipt_usage, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
+from checks import (case_url, default_runs_dir, effective_limit, load_verified_judgments, parse_labeled_args, receipt_usage, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
 BASE = default_runs_dir()
 RUNS = parse_labeled_args(
@@ -156,12 +156,7 @@ def unverified(label):
 def tier_of(label):
     e = data[label]["export"]
     tier = e.get("tier") or TIER
-    limit = e.get("max_input_tokens")
-    if not limit:
-        limits = {r.get("base_input_tokens") or r.get("max_input_tokens") or r.get("prompt_limit")
-                  for r in data[label]["receipts"].values()}
-        if len(limits) == 1:
-            limit = next(iter(limits))
+    limit = effective_limit(e, data[label]["receipts"], label, tier, strict=False)
     if limit:
         return f"{tier} at {limit:,}"
     return f"{TIER} at 6,000" if "tier" not in e else tier

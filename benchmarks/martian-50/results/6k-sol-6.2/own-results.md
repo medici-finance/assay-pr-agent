@@ -9,3 +9,5 @@ Overlap-free cases: 50, which is the whole set.
 | strict | 35 | 69 | 104 | 33.7% | 25.2% | 28.8% |
 | core | 40 | 69 | 118 | 36.7% | 25.3% | 30.0% |
 | all | 42 | 69 | 131 | 37.8% | 24.3% | 29.6% |
+
+Report generation: `38894c3dd15e659ce8976aeb0d9b9977d07eb429e65fb98e92ae631d2ac7f0cb`

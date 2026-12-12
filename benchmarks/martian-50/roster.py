@@ -1088,11 +1088,13 @@ def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, ow
         indent=1) + "\n"
     publish(run / "golden.json", golden_rows)
     publish(run / "overlap.json", overlap_rows)
-    pin = json.loads((run / "assay-pin.json").read_text())
+    pin_bytes = (run / "assay-pin.json").read_bytes()
+    pin = json.loads(pin_bytes)
     reviewer_cfg = load_reviewer(run)
     freeze = {
         "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "assay_commit": pin["commit"], "assay_tag": pin["tag"],
+        "assay_pin_sha256": hashlib.sha256(pin_bytes).hexdigest(),
         "reviewer": reviewer_cfg, "reviewer_label": REVIEWERS[reviewer_cfg["provider"]], "tier": tier,
         # The prompt limit each review runs within, where the run froze one: a tier's budget is a multiple of it.
         "max_input_tokens": max_input_tokens,

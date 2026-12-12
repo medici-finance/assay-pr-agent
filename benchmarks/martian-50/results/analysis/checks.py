@@ -652,20 +652,43 @@ def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=F
         if load_own_report and own.get("tool") != export["tool"]:
             raise SystemExit(f"{folder}: own-results.json records tool {own.get('tool')!r}, not {export['tool']!r}; "
                              "rescore with own_judge.py")
-        evaluations = json.loads((judge_dir / "evaluations.json").read_text())
+        eval_bytes = (judge_dir / "evaluations.json").read_bytes()
+        eval_sha = hashlib.sha256(eval_bytes).hexdigest()
+        evaluations = json.loads(eval_bytes)
         bd, provenance, benchmark, categories, profiles_bytes = verify_judgments(
             run, folder, judge, export, evaluations, verified_roster,
             require_claude=require_claude, manifest_cases=manifest_cases, freeze=freeze, golden_urls=golden_urls,
             include_benchmark_data=True,
         )
-        if load_own_report and (own.get("judge") or {}).get("model") != provenance[1]:
-            raise SystemExit(f"{folder}: own-results.json records judge model {(own.get('judge') or {}).get('model')!r}, "
-                             f"not {provenance[1]!r}; rescore with own_judge.py")
-        if load_own_report and own.get("with_judge_errors"):
-            own_errors = own["with_judge_errors"]
-            count = len(own_errors) if isinstance(own_errors, (list, tuple, set)) else 1
-            raise SystemExit(f"{folder}: own-results.json records judge errors on {count} case(s); "
-                             "judge them again and rescore with own_judge.py")
+        if load_own_report:
+            if (own.get("judge") or {}).get("model") != provenance[1]:
+                raise SystemExit(f"{folder}: own-results.json records judge model {(own.get('judge') or {}).get('model')!r}, "
+                                 f"not {provenance[1]!r}; rescore with own_judge.py")
+            if own.get("with_judge_errors"):
+                own_errors = own["with_judge_errors"]
+                count = len(own_errors) if isinstance(own_errors, (list, tuple, set)) else 1
+                raise SystemExit(f"{folder}: own-results.json records judge errors on {count} case(s); "
+                                 "judge them again and rescore with own_judge.py")
+            own_eval_sha = own.get("evaluations_sha256")
+            if not isinstance(own_eval_sha, str) or not own_eval_sha or own_eval_sha != eval_sha:
+                raise SystemExit(f"{folder}: own-results.json evaluations_sha256 ({own_eval_sha!r}) does not match "
+                                 f"evaluations.json ({eval_sha!r}); rescore with own_judge.py")
+            own_digests = own.get("export_digests")
+            exp_data_sha = export.get("data_sha256")
+            exp_reviews_sha = export.get("reviews_sha256")
+            if (not isinstance(own_digests, dict)
+                    or not isinstance(own_digests.get("data_sha256"), str) or not own_digests["data_sha256"]
+                    or own_digests["data_sha256"] != exp_data_sha):
+                raise SystemExit(f"{folder}: own-results.json export_digests.data_sha256 does not match export.json; "
+                                 "rescore with own_judge.py")
+            own_reviews_sha = own_digests.get("reviews_sha256")
+            if exp_reviews_sha is not None:
+                if not isinstance(own_reviews_sha, str) or not own_reviews_sha or own_reviews_sha != exp_reviews_sha:
+                    raise SystemExit(f"{folder}: own-results.json export_digests.reviews_sha256 does not match export.json; "
+                                     "rescore with own_judge.py")
+            elif own_reviews_sha is not None:
+                raise SystemExit(f"{folder}: own-results.json records export_digests.reviews_sha256 {own_reviews_sha!r} "
+                                 "where export.json records none; rescore with own_judge.py")
         receipts = None
         if load_receipts == "paired":
             tier = export.get("tier") or default_tier or os.environ.get("MARTIAN_TIER", "regular")
@@ -890,3 +913,85 @@ def same_path(a, b):
         return False
     short, long = (x, y) if len(x) <= len(y) else (y, x)
     return long[-len(short):] == short
+
+
+_INVALID_LIMIT = object()
+
+
+def _receipt_limit(rec, tier, folder, *, strict=True):
+    """Internal helper returning `_INVALID_LIMIT` on invalid/conflicting fields when `strict=False`."""
+    val = rec.get("base_input_tokens")
+    if val is not None and (type(val) is not int or val <= 0):
+        if strict:
+            raise SystemExit(f"{folder}: receipt records invalid base_input_tokens {val!r}")
+        return _INVALID_LIMIT
+    bench = rec.get("benchmark")
+    bench_limit = bench.get("prompt_limit") if isinstance(bench, dict) else None
+    if bench_limit is not None and (type(bench_limit) is not int or bench_limit <= 0):
+        if strict:
+            raise SystemExit(f"{folder}: receipt records invalid prompt_limit {bench_limit!r}")
+        return _INVALID_LIMIT
+    if val is not None and bench_limit is not None and val != bench_limit:
+        if strict:
+            raise SystemExit(f"{folder}: receipt records conflicting base_input_tokens {val} and prompt_limit {bench_limit}")
+        return _INVALID_LIMIT
+    if val is not None:
+        return val
+    if bench_limit is not None:
+        return bench_limit
+    if tier == "regular":
+        found = []
+        for field in ("max_input_tokens", "prompt_limit"):
+            v = rec.get(field)
+            if v is not None:
+                if type(v) is not int or v <= 0:
+                    if strict:
+                        raise SystemExit(f"{folder}: receipt records invalid {field} {v!r}")
+                    return _INVALID_LIMIT
+                found.append((field, v))
+        if len(found) == 2 and found[0][1] != found[1][1]:
+            if strict:
+                raise SystemExit(f"{folder}: receipt records conflicting {found[0][0]} {found[0][1]} and {found[1][0]} {found[1][1]}")
+            return _INVALID_LIMIT
+        if found:
+            return found[0][1]
+    return None
+
+
+def receipt_limit(rec, tier, folder, *, strict=True):
+    """Effective base prompt limit recorded on a receipt, or None if unrecorded.
+    Reads `base_input_tokens` and `benchmark.prompt_limit` first on every tier, and falls back to
+    top-level `max_input_tokens`/`prompt_limit` only on `regular` (where budget equals base limit;
+    on `mid`/`max`, top-level `max_input_tokens` records the multiplied tier budget)."""
+    val = _receipt_limit(rec, tier, folder, strict=strict)
+    return None if val is _INVALID_LIMIT else val
+
+
+def effective_limit(export, receipts, folder, tier, *, strict=True):
+    """Resolve and verify a run's effective base prompt limit from `export.json` and its receipts.
+    With `strict=True` (default, used by `limits.py`), invalid or conflicting limits exit; with
+    `strict=False` (used by `compare.py` for tier labeling), invalid, ambiguous, or conflicting
+    limits return None rather than fabricating a single limit."""
+    exported = export.get("max_input_tokens")
+    if exported is not None and (type(exported) is not int or exported <= 0):
+        if strict:
+            raise SystemExit(f"{folder}: export.json records invalid max_input_tokens {exported!r}")
+        return None
+    rec_limits = [_receipt_limit(r, tier, folder, strict=strict) for r in receipts.values()]
+    if any(v is _INVALID_LIMIT for v in rec_limits):
+        return None
+    recorded = {v for v in rec_limits if v is not None}
+    if len(recorded) > 1:
+        if strict:
+            raise SystemExit(f"{folder}: receipts record conflicting prompt limits {sorted(recorded)}")
+        return None
+    if recorded and any(v is None for v in rec_limits):
+        if strict:
+            raise SystemExit(f"{folder}: some receipts record prompt limit {next(iter(recorded))} while others record none")
+        return None
+    rec_limit = next(iter(recorded)) if recorded else None
+    if exported is not None and rec_limit is not None and exported != rec_limit:
+        if strict:
+            raise SystemExit(f"{folder}: export.json records prompt limit {exported}, but receipts record {rec_limit}")
+        return None
+    return exported if exported is not None else rec_limit

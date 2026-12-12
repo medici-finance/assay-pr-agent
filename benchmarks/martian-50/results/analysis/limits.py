@@ -31,7 +31,7 @@ import statistics
 import sys
 
 from by_pr import by_pull_request
-from checks import (case_url, default_runs_dir, format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, receipt_usage, reviewer_of, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
+from checks import (case_url, default_runs_dir, effective_limit, format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, receipt_limit as _receipt_limit, receipt_usage, reviewer_of, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
 BASE = default_runs_dir()
 JUDGE = validate_judge_name(os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5"))
@@ -44,53 +44,6 @@ EXPECTED_REVIEWERS = [
 ]
 STRICT = {"bug", "security", "concurrency", "data", "api"}
 CONFIGS = parse_labeled_args(os.sys.argv[1:], kind="configuration")
-
-
-def _receipt_limit(rec, tier, folder):
-    """Effective base prompt limit recorded on a receipt, or None if unrecorded."""
-    val = rec.get("base_input_tokens")
-    if val is not None and (type(val) is not int or val <= 0):
-        sys.exit(f"{folder}: receipt records invalid base_input_tokens {val!r}")
-    bench = rec.get("benchmark")
-    bench_limit = bench.get("prompt_limit") if isinstance(bench, dict) else None
-    if bench_limit is not None and (type(bench_limit) is not int or bench_limit <= 0):
-        sys.exit(f"{folder}: receipt records invalid prompt_limit {bench_limit!r}")
-    if val is not None and bench_limit is not None and val != bench_limit:
-        sys.exit(f"{folder}: receipt records conflicting base_input_tokens {val} and prompt_limit {bench_limit}")
-    if val is not None:
-        return val
-    if bench_limit is not None:
-        return bench_limit
-    if tier == "regular":
-        found = []
-        for field in ("max_input_tokens", "prompt_limit"):
-            v = rec.get(field)
-            if v is not None:
-                if type(v) is not int or v <= 0:
-                    sys.exit(f"{folder}: receipt records invalid {field} {v!r}")
-                found.append((field, v))
-        if len(found) == 2 and found[0][1] != found[1][1]:
-            sys.exit(f"{folder}: receipt records conflicting {found[0][0]} {found[0][1]} and {found[1][0]} {found[1][1]}")
-        if found:
-            return found[0][1]
-    return None
-
-
-def effective_limit(export, receipts, folder, tier):
-    """Resolve and verify a run's effective base prompt limit from `export.json` and its receipts."""
-    exported = export.get("max_input_tokens")
-    if exported is not None and (type(exported) is not int or exported <= 0):
-        sys.exit(f"{folder}: export.json records invalid max_input_tokens {exported!r}")
-    rec_limits = [_receipt_limit(r, tier, folder) for r in receipts.values()]
-    recorded = {v for v in rec_limits if v is not None}
-    if len(recorded) > 1:
-        sys.exit(f"{folder}: receipts record conflicting prompt limits {sorted(recorded)}")
-    if recorded and any(v is None for v in rec_limits):
-        sys.exit(f"{folder}: some receipts record prompt limit {next(iter(recorded))} while others record none")
-    rec_limit = next(iter(recorded)) if recorded else None
-    if exported is not None and rec_limit is not None and exported != rec_limit:
-        sys.exit(f"{folder}: export.json records prompt limit {exported}, but receipts record {rec_limit}")
-    return exported if exported is not None else rec_limit
 
 
 def load(folder):

@@ -5,6 +5,11 @@
   "model": "claude-sonnet-5-5",
   "frozen": false
  },
+ "export_digests": {
+  "data_sha256": "45bccb5e4ba26bf3514b751cfb5236173bbed993948b4b0c7639d0a8fd04fcc7",
+  "reviews_sha256": "5b9353a924d9c25a7ba063c5cafe8ef0424c5310f2bd7fe55182133ff14d5ad9"
+ },
+ "evaluations_sha256": "d0b29b235b74d5c5b9f0e3f2ac1eda9b9e80e43072edfe657c850c3e8cd1cca8",
  "cases": 50,
  "unjudged": 0,
  "with_judge_errors": [],
@@ -40,6 +45,7 @@
    "prs": 50
   }
  },
+ "overlap_checked": true,
  "overlap_free_cases": 50,
  "overlap_free": {
   "cases": 50,
@@ -77,5 +83,6 @@
     "prs": 50
    }
   }
- }
+ },
+ "report_generation": "ca10bdd72dcc28da704d92dba2c5eb760290ff0217f0eccae4c6b92508baafab"
 }

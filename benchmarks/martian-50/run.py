@@ -11,6 +11,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
+try:
+    import assay_pin
+except ModuleNotFoundError:
+    sys.path.append(str(Path(__file__).resolve().parent.parent))
+    import assay_pin
 import procgroup
 from review_output import (FROZEN, NO_LIMIT, REVIEWERS, TIERS, Unreadable, check_run, kept_environment, load_reviewer,
                            signed_in, verify_candidate)
@@ -40,6 +45,85 @@ FETCH_SECONDS = 900
 
 _REPO_LOCKS = {}
 _REPO_LOCKS_GUARD = threading.Lock()
+_FORBIDDEN_METADATA_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".pth", ".so", ".pyd", ".dylib"})
+
+
+def verify_reviewer_source(run_root, active_pin):
+    """Verify the staged `reviewer/src` tree against `active_pin` (and against `assay-source-repo`
+    when tagged or present locally) before `PYTHONPATH=reviewer/src` runs any review subprocess."""
+    run_root = Path(run_root)
+    if not isinstance(active_pin, dict):
+        raise ValueError("assay-pin.json must be a JSON object")
+    commit = active_pin.get("commit")
+    if not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise ValueError("assay-pin.json has an invalid commit SHA")
+    blobs = active_pin.get("blobs")
+    if not isinstance(blobs, dict) or "__init__.py" not in blobs:
+        raise ValueError("assay-pin.json is missing staged reviewer package blobs")
+    for rel, oid in blobs.items():
+        if (not isinstance(rel, str) or not rel or rel.startswith("/") or "\x00" in rel
+                or ".." in Path(rel).parts or not isinstance(oid, str) or not re.fullmatch(r"[a-f0-9]{40}", oid)):
+            raise ValueError(f"assay-pin.json has an invalid blob entry for {rel!r}")
+    tag = active_pin.get("tag")
+    source_file = run_root / "assay-source-repo"
+    if source_file.is_symlink():
+        raise ValueError("assay-source-repo must not be a symlink")
+    if tag is not None:
+        if not source_file.is_file():
+            raise ValueError("tagged run is missing assay-source-repo")
+        source_repo = Path(source_file.read_text(encoding="utf-8").rstrip("\n"))
+        assay_pin.verify_tree(source_repo, active_pin)
+    elif source_file.is_file():
+        source_repo = Path(source_file.read_text(encoding="utf-8").rstrip("\n"))
+        if source_repo.is_dir():
+            assay_pin.verify_tree(source_repo, active_pin)
+    reviewer_dir = run_root / "reviewer"
+    src_dir = reviewer_dir / "src"
+    pkg_dir = src_dir / "cursor_pr"
+    for directory in (reviewer_dir, src_dir, pkg_dir):
+        if directory.is_symlink():
+            raise ValueError(f"staged reviewer path uses a symlink: {directory.relative_to(run_root)}")
+    if not src_dir.is_dir() or not pkg_dir.is_dir():
+        raise ValueError("staged reviewer/src/cursor_pr directory is missing")
+    if pkg_dir.resolve() != run_root.resolve() / "reviewer" / "src" / "cursor_pr":
+        raise ValueError("staged reviewer/src/cursor_pr resolves outside this run directory")
+    for entry in src_dir.iterdir():
+        if entry.is_symlink():
+            raise ValueError(f"staged reviewer/src contains symlink {entry.name}")
+        if entry.name == "cursor_pr":
+            continue
+        if entry.is_dir() and (entry.name.endswith(".egg-info") or entry.name.endswith(".dist-info")):
+            for meta_item in entry.rglob("*"):
+                if meta_item.is_symlink():
+                    raise ValueError(f"staged reviewer metadata contains symlink {meta_item.relative_to(src_dir)}")
+                if meta_item.is_dir():
+                    continue
+                if not meta_item.is_file():
+                    raise ValueError(f"staged reviewer metadata contains non-regular file {meta_item.relative_to(src_dir)}")
+                if meta_item.suffix.lower() in _FORBIDDEN_METADATA_SUFFIXES:
+                    raise ValueError(f"staged reviewer metadata contains executable Python file {meta_item.relative_to(src_dir)}")
+            continue
+        raise ValueError(f"unexpected entry in staged reviewer/src: {entry.name}")
+    actual = {}
+    for path in pkg_dir.rglob("*"):
+        relative = path.relative_to(pkg_dir)
+        if path.is_symlink():
+            raise ValueError(f"staged reviewer source contains symlink {relative.as_posix()}")
+        if "__pycache__" in relative.parts:
+            if path.is_dir():
+                continue
+            if not path.is_file() or path.suffix != ".pyc":
+                raise ValueError(f"unexpected file in staged reviewer __pycache__: {relative.as_posix()}")
+            continue
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError(f"staged reviewer source contains non-regular file {relative.as_posix()}")
+        data = path.read_bytes()
+        actual[relative.as_posix()] = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+    if actual != blobs:
+        raise ValueError(f"staged reviewer source at {src_dir} differs from pinned commit {commit}")
+    return commit
 
 
 def _signal_stop():
@@ -229,6 +313,11 @@ def _review(index):
                     raise
             if stop.is_set():
                 return
+            if pin is not None:
+                try:
+                    verify_reviewer_source(root, pin)
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                    raise RuntimeError(f"staged reviewer verification failed before case {index}: {error}") from None
             within = f" within {limit} tokens" if limit is not None else ""
             print(f"[{index + 1}/{len(cases)}] {key} {tier}{within} {REVIEWERS[provider]} {model}", flush=True)
             # Its own process group: a timeout or shutdown also stops the CLI processes it started.
@@ -300,12 +389,21 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
         sys.exit(f"this run's freeze check failed ({error}). Restore the frozen inputs, or prepare a new run directory.")
     try:
-        pin = json.loads((root / "assay-pin.json").read_text())
+        pin_bytes = (root / "assay-pin.json").read_bytes()
+        pin = json.loads(pin_bytes)
     except (OSError, json.JSONDecodeError) as error:
         sys.exit(f"assay-pin.json in this run cannot be read ({error}). Prepare a new run directory.")
+    if not isinstance(pin, dict):
+        sys.exit("assay-pin.json in this run is not a JSON object. Prepare a new run directory.")
+    if "assay_pin_sha256" in freeze and hashlib.sha256(pin_bytes).hexdigest() != freeze["assay_pin_sha256"]:
+        sys.exit("assay-pin.json differs from the frozen Assay revision. Restore it, or prepare a new run directory.")
     if "assay_commit" in freeze:
         if pin.get("commit") != freeze["assay_commit"] or ("assay_tag" in freeze and pin.get("tag") != freeze["assay_tag"]):
             sys.exit("assay-pin.json differs from the frozen Assay revision. Restore it, or prepare a new run directory.")
+    try:
+        verify_reviewer_source(root, pin)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        sys.exit(f"staged reviewer source failed verification ({error}). Restore the staged reviewer, or prepare a new run directory.")
     # The tier and the prompt limit every review of this run runs within, read once here and given to
     # each, so that a freeze edited while the run goes on changes no review the runner starts.
     tier, limit = freeze.get("tier"), freeze.get("max_input_tokens")

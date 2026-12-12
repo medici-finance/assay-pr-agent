@@ -201,6 +201,7 @@ class Roster(unittest.TestCase):
             (earlier / "manifest.json").write_text(json.dumps([{"nwo": "elsewhere/other", "pr_number": 1}]))
             with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [other, earlier / "manifest.json"], "regular", ["openai/gpt-5.2"])
+            self.assertEqual(freeze["assay_pin_sha256"], hashlib.sha256((run_dir / "assay-pin.json").read_bytes()).hexdigest())
             cases = json.loads((run_dir / "manifest.json").read_text())
             self.assertEqual([case["index"] for case in cases], list(range(50)))
             self.assertEqual(cases[0]["base"], first["base"])
@@ -5591,6 +5592,109 @@ class Scoring(unittest.TestCase):
             self.assertNotIn(".results.current", unlinked)
             self.assertNotIn(".own-results.current", unlinked)
 
+    def test_own_judge_binds_report_to_export_and_evaluations_digests(self):
+        # Finding 3 (c20): own_judge.score() binds own-results.json (and report_generation) to the
+        # exact evaluations.json bytes scored and export.json digests across both judging and --rescore.
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian, tool, data = self.exported(tmp, judges=["openai/gpt-5.2"])
+            exp = json.loads((run_dir / "export.json").read_text())
+            model = "claude-sonnet-5-5"
+            urls = sorted(data)
+            folder = run_dir / "scoring/results" / model
+            folder.mkdir()
+            ev1 = {url: {tool: {"tp": 1, "fp": 0, "fn": 0}} for url in urls}
+            ev1_bytes = json.dumps(ev1).encode("utf-8")
+            (folder / "evaluations.json").write_bytes(ev1_bytes)
+            (folder / "judged.json").write_text(json.dumps(own_judge.candidate_digests(data, tool)))
+            (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": model}))
+
+            # 1. --rescore binds own-results.json to exact evaluations_sha256 and export_digests.
+            with patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                own_judge.main()
+            rep1 = json.loads((folder / "own-results.json").read_text())
+            root_rep1 = json.loads((run_dir / "own-results.json").read_text())
+            self.assertEqual(rep1, root_rep1)
+            self.assertEqual(rep1["evaluations_sha256"], hashlib.sha256(ev1_bytes).hexdigest())
+            self.assertEqual(rep1["export_digests"], {
+                "data_sha256": exp["data_sha256"],
+                "reviews_sha256": exp["reviews_sha256"],
+            })
+            gen1 = rep1["report_generation"]
+
+            # 2. Different evaluations.json bytes (even with identical aggregate counts) change evaluations_sha256
+            #    and report_generation on rescore.
+            ev2_bytes = (json.dumps(ev1, indent=2) + "\n").encode("utf-8")
+            self.assertNotEqual(ev2_bytes, ev1_bytes)
+            (folder / "evaluations.json").write_bytes(ev2_bytes)
+            with patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                own_judge.main()
+            rep2 = json.loads((folder / "own-results.json").read_text())
+            self.assertEqual(rep2["evaluations_sha256"], hashlib.sha256(ev2_bytes).hexdigest())
+            self.assertNotEqual(rep2["evaluations_sha256"], rep1["evaluations_sha256"])
+            self.assertNotEqual(rep2["report_generation"], gen1)
+
+            # 3. Single-read binding: if evaluations.json changes after saved() read it, own-results.json
+            #    still records the SHA-256 of the exact bytes that were scored.
+            orig_stale = own_judge.stale_cases
+            ev3_bytes = (json.dumps({url: {tool: {"tp": 0, "fp": 1, "fn": 1}} for url in urls})).encode("utf-8")
+            def overwrite_after_read(state, saved_d, fresh_d, t):
+                (folder / "evaluations.json").write_bytes(ev3_bytes)
+                return orig_stale(state, saved_d, fresh_d, t)
+            with patch.object(own_judge, "stale_cases", overwrite_after_read), \
+                    patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                own_judge.main()
+            rep3 = json.loads((folder / "own-results.json").read_text())
+            self.assertEqual(rep3["evaluations_sha256"], hashlib.sha256(ev2_bytes).hexdigest())
+            self.assertNotEqual(rep3["evaluations_sha256"], hashlib.sha256(ev3_bytes).hexdigest())
+
+            # 4. Judging path (non-rescore) also returns _Evaluations carrying exact sha256 and binds report
+            #    even if evaluations.json on disk is modified after judge() reads it.
+            ev4_bytes = json.dumps({url: {tool: {"tp": 1, "fp": 1, "fn": 0}} for url in urls}).encode("utf-8")
+            ev4_post = json.dumps({url: {tool: {"tp": 0, "fp": 0, "fn": 2}} for url in urls}).encode("utf-8")
+            (folder / "evaluations.json").write_bytes(ev4_bytes)
+            async def noop():
+                return None
+            dedup_mod = types.SimpleNamespace(DedupLLM=object, main=noop)
+            judge_mod = types.SimpleNamespace(LLMJudge=object, main=noop)
+            loaded = [dedup_mod, judge_mod]
+            orig_judged_digests = own_judge.judged_digests
+            def overwrite_after_judge_read(fld, fresh, t):
+                (folder / "evaluations.json").write_bytes(ev4_post)
+                return orig_judged_digests(fld, fresh, t)
+            with patch.object(own_judge, "copy_golden", return_value=[]), \
+                    patch.object(own_judge, "verified_pipeline_sources", return_value={"step2_5_dedup_candidates.py": b"", "step3_judge_comments.py": b""}), \
+                    patch.object(own_judge, "load_verified_module", side_effect=lambda *a, **k: loaded.pop(0)), \
+                    patch.object(own_judge, "judged_digests", overwrite_after_judge_read), \
+                    patch.object(sys, "argv", ["own_judge.py", str(run_dir)]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                own_judge.main()
+            rep4 = json.loads((folder / "own-results.json").read_text())
+            self.assertEqual(rep4["evaluations_sha256"], hashlib.sha256(ev4_bytes).hexdigest())
+            self.assertNotEqual(rep4["evaluations_sha256"], hashlib.sha256(ev4_post).hexdigest())
+            self.assertEqual(rep4["export_digests"], {
+                "data_sha256": exp["data_sha256"],
+                "reviews_sha256": exp["reviews_sha256"],
+            })
+
+            # 5. Direct score() call with evaluations_sha256=None uses _Evaluations.sha256 (not overwritten disk),
+            #    and when passed a plain dict falls back to hashing folder/evaluations.json.
+            ev_obj = own_judge._Evaluations(json.loads(ev4_bytes))
+            ev_obj.sha256 = hashlib.sha256(ev4_bytes).hexdigest()
+            ev5_bytes = json.dumps({url: {tool: {"tp": 0, "fp": 0, "fn": 1}} for url in urls}).encode("utf-8")
+            (folder / "evaluations.json").write_bytes(ev5_bytes)
+            with contextlib.redirect_stdout(io.StringIO()):
+                own_judge.score(run_dir, folder, model, tool, ev_obj, False, True, exp)
+            rep5 = json.loads((folder / "own-results.json").read_text())
+            self.assertEqual(rep5["evaluations_sha256"], hashlib.sha256(ev4_bytes).hexdigest())
+            self.assertNotEqual(rep5["evaluations_sha256"], hashlib.sha256(ev5_bytes).hexdigest())
+            with contextlib.redirect_stdout(io.StringIO()):
+                own_judge.score(run_dir, folder, model, tool, json.loads(ev5_bytes), False, True, exp)
+            rep6 = json.loads((folder / "own-results.json").read_text())
+            self.assertEqual(rep6["evaluations_sha256"], hashlib.sha256(ev5_bytes).hexdigest())
+
 
 class PairedTest(unittest.TestCase):
     @staticmethod
@@ -5700,6 +5804,16 @@ class Analysis(unittest.TestCase):
         comments.mkdir(parents=True)
         (comments / "one.json").write_text(json.dumps(golden))
         return run
+
+    @staticmethod
+    def own_report_bindings(run, judge="judge"):
+        """Return matching `export_digests` and `evaluations_sha256` for a synthetic `own-results.json`."""
+        exp = json.loads((run / "export.json").read_text())
+        eval_bytes = (run / f"scoring/results/{judge}/evaluations.json").read_bytes()
+        return {
+            "export_digests": {"data_sha256": exp.get("data_sha256"), "reviews_sha256": exp.get("reviews_sha256")},
+            "evaluations_sha256": hashlib.sha256(eval_bytes).hexdigest(),
+        }
 
     @staticmethod
     def command(script, runs, *arguments, **environment):
@@ -5975,10 +6089,11 @@ class Analysis(unittest.TestCase):
     def test_the_comparison_reads_a_run_s_own_judge_s_report_from_its_root_or_the_judge_s_folder(self):
         cases = [(sha("head 1"), [], ["In src/auth/login.py the token is never checked."])]
         scorer = "PROFILE_CATEGORIES = {'strict': ['bug'], 'core': ['bug'], 'all': ['bug']}\n\ndef _load_golden_categories(folder):\n    return {}\n"
-        def report_json(tool, model="judge", cases_n=1, unjudged=0, fn=1):
+        def report_json(run_dir, tool, model="judge", cases_n=1, unjudged=0, fn=1):
             return json.dumps({"tool": tool, "judge": {"provider": "claude", "model": model},
                                "cases": cases_n, "unjudged": unjudged,
-                               "profiles": {profile: {"tp": 0, "fp": 0, "fn": fn} for profile in ("strict", "core", "all")}})
+                               "profiles": {profile: {"tp": 0, "fp": 0, "fn": fn} for profile in ("strict", "core", "all")}}
+                              | self.own_report_bindings(run_dir))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp, "runs")
             root.mkdir()
@@ -5989,11 +6104,11 @@ class Analysis(unittest.TestCase):
             # A run that froze at most one subscription judge keeps its report at its root, and one that
             # froze several keeps each judge's beside its judgments: the judge's folder is preferred,
             # and the root is read as a fallback only when its recorded model matches MARTIAN_JUDGE.
-            (root / "a/own-results.json").write_text(report_json("t-a"))
-            (root / "b/scoring/results/judge/own-results.json").write_text(report_json("t-b"))
+            (root / "a/own-results.json").write_text(report_json(root / "a", "t-a"))
+            (root / "b/scoring/results/judge/own-results.json").write_text(report_json(root / "b", "t-b"))
             # Even when another model overwrote the root report on a legacy run, the selected judge's
             # folder report is preferred and verified.
-            (root / "b/own-results.json").write_text(report_json("t-b", model="other-judge", fn=99))
+            (root / "b/own-results.json").write_text(report_json(root / "b", "t-b", model="other-judge", fn=99))
             compared = self.command("compare.py", root, "A=a", "B=b")
             self.assertEqual((compared.returncode, compared.stderr), (0, ""), compared.stderr)
             self.assertEqual([line.split()[-1] for line in compared.stdout.splitlines() if line.endswith((" ok", " MISMATCH"))], ["ok"] * 6)
@@ -6009,7 +6124,7 @@ class Analysis(unittest.TestCase):
             self.assertEqual(refused.stderr.strip(), "b has no own-results.json in the judge folder under scoring/results or at its root; "
                                                      "judge it with own_judge.py")
             # Restore b's report, then test judgment provenance checks against the current export.
-            (root / "b/scoring/results/judge/own-results.json").write_text(report_json("t-b"))
+            (root / "b/scoring/results/judge/own-results.json").write_text(report_json(root / "b", "t-b"))
             # 1. Re-export changed comments after judging (stale judged.json): refused.
             orig_bd = (root / "b/scoring/results/benchmark_data.json").read_bytes()
             orig_exp = (root / "b/export.json").read_text()
@@ -6243,10 +6358,11 @@ class Analysis(unittest.TestCase):
         import fcntl
         import threading
         scorer = "PROFILE_CATEGORIES = {'strict': {'bug'}, 'core': {'bug'}, 'all': {'bug'}}\ndef _load_golden_categories(p): return {}\n"
-        def own_json(tool, model="judge", cases_n=2, fn=2):
+        def own_json(run_dir, tool, model="judge", cases_n=2, fn=2):
             return json.dumps({"tool": tool, "judge": {"provider": "claude", "model": model},
                                "cases": cases_n, "unjudged": 0,
-                               "profiles": {p: {"tp": 0, "fp": 0, "fn": fn} for p in ("strict", "core", "all")}})
+                               "profiles": {p: {"tp": 0, "fp": 0, "fn": fn} for p in ("strict", "core", "all")}}
+                              | self.own_report_bindings(run_dir))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp, "runs")
             root.mkdir()
@@ -6278,7 +6394,7 @@ class Analysis(unittest.TestCase):
                 self.recorded(root, name, "regular", cases_a, limit=6000, judge_meta=ep_a, reviewer=rev)
                 (root / name / "martian/offline/analysis").mkdir(parents=True)
                 (root / name / "martian/offline/analysis/score_profiles.py").write_text(scorer)
-                (root / name / "own-results.json").write_text(own_json(f"t-{name}"))
+                (root / name / "own-results.json").write_text(own_json(root / name, f"t-{name}"))
             self.recorded(root, "eb1", "regular", cases_a, limit=6000, judge_meta=ep_b, reviewer=revs[0])
             # limits.py and compare.py refuse an endpoint judge folder (never mislabel it as Claude Code).
             lim_ep = self.command("limits.py", root, "6k=ea1,ea2,ea3")
@@ -6303,7 +6419,7 @@ class Analysis(unittest.TestCase):
             no_prov = self.command("paired.py", root, "A=pa", "B=leg")
             self.assertEqual((no_prov.returncode, no_prov.stdout), (1, ""))
             self.assertIn("no judge.json", no_prov.stderr)
-            (root / "leg/own-results.json").write_text(own_json("t-leg"))
+            (root / "leg/own-results.json").write_text(own_json(root / "leg", "t-leg"))
             leg_ok = self.command("paired.py", root, "A=pa", "B=leg")
             self.assertEqual((leg_ok.returncode, leg_ok.stderr), (0, ""), leg_ok.stderr)
             (root / "leg/results.json").write_text(json.dumps({
@@ -6332,7 +6448,7 @@ class Analysis(unittest.TestCase):
                 self.recorded(root, name, "regular", cases_a if name == "oa" else [(sha("head 1"), [], ["Other golden."]), (sha("head 2"), [], [c2])])
                 (root / name / "martian/offline/analysis").mkdir(parents=True)
                 (root / name / "martian/offline/analysis/score_profiles.py").write_text(scorer)
-                (root / name / "own-results.json").write_text(own_json(f"t-{name}"))
+                (root / name / "own-results.json").write_text(own_json(root / name, f"t-{name}"))
             opt_env = {"PATH": os.environ["PATH"], "MARTIAN_RUNS": str(root), "MARTIAN_JUDGE": "judge", "PYTHONOPTIMIZE": "1"}
             opt_cmp = subprocess.run([sys.executable, "-O", str(Analysis.SCRIPTS / "compare.py"), "A=oa", "B=ob"],
                                      env=opt_env, capture_output=True, text=True, timeout=60)
@@ -6438,20 +6554,6 @@ class Analysis(unittest.TestCase):
                 rec["benchmark"]["provider"] = receipt_provider
                 rec["benchmark"]["model"] = reviewer_model
                 rpath.write_text(json.dumps(rec))
-            # Write matching own-results.json/md for compare.py.
-            tool = f"t-{name}"
-            strict_fn = 1 if cat2 in ("bug", "security") else 0
-            own_rec = {
-                "tool": tool, "judge": {"provider": "claude", "model": "judge"},
-                "cases": 2, "unjudged": 0,
-                "profiles": {
-                    "strict": {"tp": 1, "fp": 0, "fn": strict_fn},
-                    "core": {"tp": 1, "fp": 0, "fn": strict_fn},
-                    "all": {"tp": 1, "fp": 0, "fn": 1},
-                },
-            }
-            (run_dir / "scoring/results/judge/own-results.json").write_text(json.dumps(own_rec))
-            (run_dir / "scoring/results/judge/own-results.md").write_text("# Report\n")
             manifest_sha = hashlib.sha256((run_dir / "manifest.json").read_bytes()).hexdigest()
             bm_sha = {
                 "offline/golden_comments": checks._path_digest(run_dir / "martian/offline/golden_comments"),
@@ -6475,6 +6577,20 @@ class Analysis(unittest.TestCase):
             if with_reviews_sha:
                 exp["reviews_sha256"] = checks.reviews_digest_of(run_dir, "regular", manifest)
             (run_dir / "export.json").write_text(json.dumps(exp))
+            # Write matching own-results.json/md for compare.py after export.json is finalized.
+            tool = f"t-{name}"
+            strict_fn = 1 if cat2 in ("bug", "security") else 0
+            own_rec = {
+                "tool": tool, "judge": {"provider": "claude", "model": "judge"},
+                "cases": 2, "unjudged": 0,
+                "profiles": {
+                    "strict": {"tp": 1, "fp": 0, "fn": strict_fn},
+                    "core": {"tp": 1, "fp": 0, "fn": strict_fn},
+                    "all": {"tp": 1, "fp": 0, "fn": 1},
+                },
+            } | self.own_report_bindings(run_dir)
+            (run_dir / "scoring/results/judge/own-results.json").write_text(json.dumps(own_rec))
+            (run_dir / "scoring/results/judge/own-results.md").write_text("# Report\n")
             return run_dir, manifest
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -6799,11 +6915,6 @@ class Analysis(unittest.TestCase):
                 (folder / "judged.json").write_text(json.dumps(score.candidate_digests(bd, tool)))
                 (folder / "evaluations.json").write_text(json.dumps(judged))
                 (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": "judge"}))
-                (run / "own-results.json").write_text(json.dumps({
-                    "tool": tool, "judge": {"provider": "claude", "model": "judge"}, "cases": 2, "unjudged": 0,
-                    "profiles": {p: {"tp": 0, "fp": 2, "fn": 2, "precision": 0.0, "recall": 0.0, "f1": 0.0}
-                                 for p in ("strict", "core", "all")},
-                }))
                 (run / "martian/offline/golden_comments").mkdir(parents=True)
                 (run / "martian/offline/golden_comments/one.json").write_text(json.dumps(gcomments))
                 (run / "martian/offline/analysis").mkdir(parents=True)
@@ -6816,6 +6927,11 @@ class Analysis(unittest.TestCase):
                     "comments": 0, "assay_commit": "1" * 40, "manifest_sha256": msha, "golden_sha256": gsha,
                     "data_sha256": hashlib.sha256(bd_bytes).hexdigest(), "cases_by_key": cases_by_key,
                 }))
+                (run / "own-results.json").write_text(json.dumps({
+                    "tool": tool, "judge": {"provider": "claude", "model": "judge"}, "cases": 2, "unjudged": 0,
+                    "profiles": {p: {"tp": 0, "fp": 2, "fn": 2, "precision": 0.0, "recall": 0.0, "f1": 0.0}
+                                 for p in ("strict", "core", "all")},
+                } | self.own_report_bindings(run)))
                 return run
 
             for name, rev in zip(("a1", "a2", "a3"), revs):
@@ -6978,7 +7094,7 @@ class Analysis(unittest.TestCase):
                     "tool": f"t-{name}", "judge": {"provider": "claude", "model": "judge"}, "cases": 2, "unjudged": 0,
                     "profiles": {p: {"tp": 0, "fp": 0, "fn": 2, "precision": 0.0, "recall": 0.0, "f1": 0.0}
                                  for p in ("strict", "core", "all")},
-                }))
+                } | self.own_report_bindings(run)))
                 exp = json.loads((run / "export.json").read_text())
                 exp["max_input_tokens"] = None
                 (run / "export.json").write_text(json.dumps(exp))
@@ -7094,7 +7210,7 @@ class Analysis(unittest.TestCase):
                 "tool": exp_a["tool"], "judge": {"provider": "claude", "model": "judge"}, "cases": 1, "unjudged": 0,
                 "profiles": {pr: {"tp": 0, "fp": 0, "fn": 1, "precision": 0.0, "recall": 0.0, "f1": 0.0}
                              for pr in ("strict", "core", "all")},
-            }))
+            } | self.own_report_bindings(root / "a")))
             (root / "a/martian/offline/analysis").mkdir(parents=True, exist_ok=True)
             (root / "a/martian/offline/analysis/score_profiles.py").write_text(
                 "PROFILE_CATEGORIES = {'strict': {'bug'}, 'core': {'bug'}, 'all': {'bug'}}\n"
@@ -7138,7 +7254,7 @@ class Analysis(unittest.TestCase):
                     "tool": ex["tool"], "judge": {"provider": "claude", "model": "judge"}, "cases": 1, "unjudged": 0,
                     "profiles": {pr: {"tp": 0, "fp": 0, "fn": 1, "precision": 0.0, "recall": 0.0, "f1": 0.0}
                                  for pr in ("strict", "core", "all")},
-                }))
+                } | self.own_report_bindings(root / extra_name)))
                 (root / extra_name / "martian/offline/analysis").mkdir(parents=True, exist_ok=True)
                 (root / extra_name / "martian/offline/analysis/score_profiles.py").write_text(
                     "PROFILE_CATEGORIES = {'strict': {'bug'}, 'core': {'bug'}, 'all': {'bug'}}\n"
@@ -7352,7 +7468,7 @@ class Analysis(unittest.TestCase):
                 "tool": exp["tool"], "judge": {"provider": "claude", "model": "judge"}, "cases": 1, "unjudged": 0,
                 "profiles": {pr: {"tp": 0, "fp": 0, "fn": 1, "precision": 0.0, "recall": 0.0, "f1": 0.0}
                              for pr in ("strict", "core", "all")},
-            }))
+            } | self.own_report_bindings(runs_root / "run-a")))
             (runs_root / "run-a/martian/offline/analysis").mkdir(parents=True, exist_ok=True)
             (runs_root / "run-a/martian/offline/analysis/score_profiles.py").write_text(
                 "PROFILE_CATEGORIES = {'strict': {'bug'}, 'core': {'bug'}, 'all': {'bug'}}\n"
@@ -7383,7 +7499,7 @@ class Analysis(unittest.TestCase):
                     "tool": ex["tool"], "judge": {"provider": "claude", "model": "judge"}, "cases": 1, "unjudged": 0,
                     "profiles": {pr: {"tp": 0, "fp": 0, "fn": 1, "precision": 0.0, "recall": 0.0, "f1": 0.0}
                                  for pr in ("strict", "core", "all")},
-                }))
+                } | self.own_report_bindings(root / name)))
                 (root / name / "martian/offline/analysis").mkdir(parents=True, exist_ok=True)
                 (root / name / "martian/offline/analysis/score_profiles.py").write_text(
                     "PROFILE_CATEGORIES = {'strict': {'bug'}, 'core': {'bug'}, 'all': {'bug'}}\n"
@@ -7542,7 +7658,7 @@ class Analysis(unittest.TestCase):
                 "tool": exp["tool"], "judge": {"provider": "claude", "model": "judge"},
                 "cases": 2, "unjudged": 0,
                 "profiles": {pr: {"tp": 0, "fp": 0, "fn": 2} for pr in ("strict", "core", "all")},
-            }))
+            } | self.own_report_bindings(run_dir)))
             return run_dir, keys
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -7688,7 +7804,7 @@ class Analysis(unittest.TestCase):
             "tool": exp["tool"], "judge": {"provider": "claude", "model": "judge"},
             "cases": len(cases), "unjudged": 0,
             "profiles": {pr: {"tp": 0, "fp": 0, "fn": len(cases)} for pr in ("strict", "core", "all")},
-        }))
+        } | self.own_report_bindings(run_dir)))
         return run_dir
 
     def test_analyses_reject_evaluations_with_judge_errors(self):
@@ -8004,7 +8120,7 @@ class Analysis(unittest.TestCase):
                     "tool": f"t-{name}", "judge": {"provider": "claude", "model": "judge"},
                     "cases": 1, "unjudged": 0,
                     "profiles": {prof: {"tp": tp_n, "fp": 0, "fn": fn_n} for prof in ("strict", "core", "all")},
-                }))
+                } | self.own_report_bindings(run_dir)))
                 return run_dir
 
             # Unit checks on _snapshot_directory, _parse_golden_categories, _verify_benchmark_snapshot,
@@ -8104,6 +8220,9 @@ class Analysis(unittest.TestCase):
                 if fname == "export.json":
                     doc["data_sha256"] = hashlib.sha256(bd_bytes).hexdigest()
                 fp.write_text(json.dumps(doc))
+            own_doc = json.loads((root / "s1/own-results.json").read_text())
+            own_doc.update(self.own_report_bindings(root / "s1"))
+            (root / "s1/own-results.json").write_text(json.dumps(own_doc))
             c_fallback = self.command("compare.py", root, "Sonnet 5.5=s1")
             self.assertEqual((c_fallback.returncode, c_fallback.stderr), (0, ""), c_fallback.stderr)
             self.assertEqual([ln.split()[-1] for ln in c_fallback.stdout.splitlines() if ln.endswith((" ok", " MISMATCH"))], ["ok"] * 3)
@@ -8269,7 +8388,7 @@ class Analysis(unittest.TestCase):
                     "tool": ex["tool"], "judge": {"provider": "claude", "model": "judge"}, "cases": 1, "unjudged": 0,
                     "profiles": {pr: {"tp": 0, "fp": 0, "fn": 1, "precision": 0.0, "recall": 0.0, "f1": 0.0}
                                  for pr in ("strict", "core", "all")},
-                }))
+                } | self.own_report_bindings(root / name)))
                 (root / name / "martian/offline/analysis").mkdir(parents=True, exist_ok=True)
                 (root / name / "martian/offline/analysis/score_profiles.py").write_text(
                     "PROFILE_CATEGORIES = {'strict': {'bug'}, 'core': {'bug'}, 'all': {'bug'}}\n"
@@ -8309,6 +8428,234 @@ class Analysis(unittest.TestCase):
             self.assertEqual(lim_o.split()[3:7], ["3,420", "400", "3,000", "60"])
             lim_c = next(ln for ln in lim_e.splitlines() if ln.startswith("6k regular") and "Sol" in ln)
             self.assertEqual(lim_c.split()[4:8], ["1,000", "300", "0", "40"])
+
+    def test_compare_rejects_stale_or_unbound_own_results_report(self):
+        # Finding 3 (c20): compare.py / checks.load_verified_judgments must require own-results.json to
+        # carry export_digests and evaluations_sha256 matching current export.json and evaluations.json,
+        # catching stale reports left when rejudging updates evaluations.json without republishing.
+        c1 = "In src/a.py the timeout is ignored."
+        c2 = "In src/b.py the mutex leaks."
+        cases = [(sha("h1"), [], [c1]), (sha("h2"), [], [c2])]
+        scorer = "PROFILE_CATEGORIES = {'strict': ['bug'], 'core': ['bug'], 'all': ['bug']}\n\ndef _load_golden_categories(folder):\n    return {}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            for name in ("a", "b"):
+                run_dir = self.recorded(root, name, "regular", cases, found=(c1,))
+                (run_dir / "martian/offline/analysis").mkdir(parents=True, exist_ok=True)
+                (run_dir / "martian/offline/analysis/score_profiles.py").write_text(scorer)
+                exp = json.loads((run_dir / "export.json").read_text())
+                exp["reviews_sha256"] = hashlib.sha256(b"fake-reviews").hexdigest()
+                # Also write matching findings so verify_export_reviews passes.
+                manifest = json.loads((run_dir / "manifest.json").read_text())
+                fdir = run_dir / "regular/findings"
+                fdir.mkdir(parents=True, exist_ok=True)
+                rows = []
+                for idx, case in enumerate(manifest, 1):
+                    key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
+                    fpath = fdir / f"{key}.json"
+                    fpath.write_text(json.dumps({"findings": [{"file": "src/a.py", "start_line": 1, "message": f"Finding {idx}."}]}))
+                    rows.append(f"{key} {hashlib.sha256(fpath.read_bytes()).hexdigest()}")
+                exp["reviews_sha256"] = hashlib.sha256("\n".join(rows).encode()).hexdigest()
+                (run_dir / "export.json").write_text(json.dumps(exp))
+                own_doc = {
+                    "tool": exp["tool"], "judge": {"provider": "claude", "model": "judge"},
+                    "cases": 2, "unjudged": 0,
+                    "profiles": {p: {"tp": 1, "fp": 0, "fn": 1} for p in ("strict", "core", "all")},
+                } | self.own_report_bindings(run_dir)
+                target = (run_dir / "scoring/results/judge/own-results.json") if name == "a" else (run_dir / "own-results.json")
+                target.write_text(json.dumps(own_doc))
+
+            # Baseline passes for both judge-folder and root-fallback own-results.json.
+            ok = self.command("compare.py", root, "A=a", "B=b")
+            self.assertEqual((ok.returncode, ok.stderr), (0, ""), ok.stderr)
+
+            # 1. Rejudging updates evaluations.json (swapping which case is TP vs FN while keeping exact same
+            #    totals, model, tool, and case count!) without republishing own-results.json -> refused!
+            ev_path = root / "a/scoring/results/judge/evaluations.json"
+            orig_ev = ev_path.read_bytes()
+            swapped = json.loads(orig_ev)
+            u1, u2 = sorted(swapped)
+            swapped[u1]["t-a"]["true_positives"], swapped[u1]["t-a"]["false_negatives"] = [], [{"golden_comment": c1, "category": "bug"}]
+            swapped[u2]["t-a"]["true_positives"], swapped[u2]["t-a"]["false_negatives"] = [{"golden_comment": c2, "category": "bug"}], []
+            ev_path.write_text(json.dumps(swapped))
+            stale = self.command("compare.py", root, "A=a", "B=b")
+            self.assertEqual((stale.returncode, stale.stdout), (1, ""))
+            self.assertIn("evaluations_sha256", stale.stderr)
+            self.assertIn("rescore with own_judge.py", stale.stderr)
+            ev_path.write_bytes(orig_ev)
+
+            # 2. Missing, empty, or non-string evaluations_sha256 -> refused (also tested on root fallback B).
+            for own_path in (root / "a/scoring/results/judge/own-results.json", root / "b/own-results.json"):
+                orig_own = own_path.read_text()
+                for mutate in (
+                    lambda d: d.pop("evaluations_sha256"),
+                    lambda d: d.__setitem__("evaluations_sha256", ""),
+                    lambda d: d.__setitem__("evaluations_sha256", 123),
+                ):
+                    doc = json.loads(orig_own)
+                    mutate(doc)
+                    own_path.write_text(json.dumps(doc))
+                    bad = self.command("compare.py", root, "A=a", "B=b")
+                    self.assertEqual((bad.returncode, bad.stdout), (1, ""))
+                    self.assertIn("evaluations_sha256", bad.stderr)
+                own_path.write_text(orig_own)
+
+            # 3. Missing/non-dict export_digests, or missing/mismatched data_sha256 / reviews_sha256 -> refused.
+            own_a = root / "a/scoring/results/judge/own-results.json"
+            orig_own_a = own_a.read_text()
+            for mutate, expected_msg in (
+                (lambda d: d.pop("export_digests"), "export_digests.data_sha256"),
+                (lambda d: d.__setitem__("export_digests", "bad"), "export_digests.data_sha256"),
+                (lambda d: d["export_digests"].__setitem__("data_sha256", ""), "export_digests.data_sha256"),
+                (lambda d: d["export_digests"].__setitem__("data_sha256", "0" * 64), "export_digests.data_sha256"),
+                (lambda d: d["export_digests"].pop("reviews_sha256"), "export_digests.reviews_sha256"),
+                (lambda d: d["export_digests"].__setitem__("reviews_sha256", ""), "export_digests.reviews_sha256"),
+                (lambda d: d["export_digests"].__setitem__("reviews_sha256", "f" * 64), "export_digests.reviews_sha256"),
+            ):
+                doc = json.loads(orig_own_a)
+                mutate(doc)
+                own_a.write_text(json.dumps(doc))
+                bad = self.command("compare.py", root, "A=a", "B=b")
+                self.assertEqual((bad.returncode, bad.stdout), (1, ""))
+                self.assertIn(expected_msg, bad.stderr)
+            own_a.write_text(orig_own_a)
+
+            # 4. Legacy export without reviews_sha256: accepted when own-results has reviews_sha256=None,
+            #    refused when own-results carries a stray non-null reviews_sha256.
+            exp_b_path = root / "b/export.json"
+            exp_b = json.loads(exp_b_path.read_text())
+            exp_b.pop("reviews_sha256")
+            exp_b_path.write_text(json.dumps(exp_b))
+            stray = self.command("compare.py", root, "A=a", "B=b")
+            self.assertEqual((stray.returncode, stray.stdout), (1, ""))
+            self.assertIn("where export.json records none", stray.stderr)
+            own_b_path = root / "b/own-results.json"
+            own_b = json.loads(own_b_path.read_text())
+            own_b["export_digests"]["reviews_sha256"] = None
+            own_b_path.write_text(json.dumps(own_b))
+            leg_ok = self.command("compare.py", root, "A=a", "B=b")
+            self.assertEqual((leg_ok.returncode, leg_ok.stderr), (0, ""), leg_ok.stderr)
+
+            # 5. Root-level own-results.json also refuses non-empty with_judge_errors.
+            own_b["with_judge_errors"] = ["https://github.com/o/r/pull/1"]
+            own_b_path.write_text(json.dumps(own_b))
+            err_bad = self.command("compare.py", root, "A=a", "B=b")
+            self.assertEqual((err_bad.returncode, err_bad.stdout), (1, ""))
+            self.assertIn("records judge errors", err_bad.stderr)
+
+    def test_compare_and_limits_share_base_prompt_limit_resolution(self):
+        # Finding 4 (c20): compare.py must share limits.py's base prompt-limit resolution
+        # (checks.effective_limit): on mid/max tiers, read benchmark.prompt_limit (and base_input_tokens)
+        # rather than misreporting top-level max_input_tokens (the multiplied tier budget).
+        c1 = "In src/auth/login.py the token is never checked."
+        c2 = "The cache key in src/cache.py is never cleared."
+        cases = [(sha("head 1"), [], [c1]), (sha("head 2"), [], [c2])]
+        scorer = "PROFILE_CATEGORIES = {'strict': ['bug'], 'core': ['bug'], 'all': ['bug']}\n\ndef _load_golden_categories(folder):\n    return {}\n"
+        revs = (
+            {"provider": "claude", "model": "claude-sonnet-5-5"},
+            {"provider": "claude", "model": "opus"},
+            {"provider": "codex", "model": "gpt-6.2-sol"},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            def setup(name, tier, receipt_extras, *, exp_limit=None, rev=None):
+                run_dir = self.recorded(root, name, tier, cases, named=True, limit=exp_limit, reviewer=rev)
+                (run_dir / "martian/offline/analysis").mkdir(parents=True, exist_ok=True)
+                (run_dir / "martian/offline/analysis/score_profiles.py").write_text(scorer)
+                exp = json.loads((run_dir / "export.json").read_text())
+                exp["max_input_tokens"] = exp_limit
+                (run_dir / "export.json").write_text(json.dumps(exp))
+                (run_dir / "own-results.json").write_text(json.dumps({
+                    "tool": f"t-{name}", "judge": {"provider": "claude", "model": "judge"}, "cases": 2, "unjudged": 0,
+                    "profiles": {p: {"tp": 0, "fp": 0, "fn": 2, "precision": 0.0, "recall": 0.0, "f1": 0.0}
+                                 for p in ("strict", "core", "all")},
+                } | self.own_report_bindings(run_dir)))
+                for p_rec, extra in zip(sorted((run_dir / tier / "receipts").glob("*.json")), receipt_extras):
+                    rec = json.loads(p_rec.read_text())
+                    bench = dict(rec.get("benchmark") or {})
+                    if rev is not None:
+                        bench.update(provider=rev["provider"], model=rev["model"])
+                    extra_copy = dict(extra)
+                    if "benchmark" in extra_copy:
+                        bench.update(extra_copy.pop("benchmark"))
+                    rec.update(extra_copy)
+                    rec["benchmark"] = bench
+                    p_rec.write_text(json.dumps(rec))
+                return run_dir
+
+            # 1. Legacy mid export (no export limit, no base_input_tokens) with nested benchmark.prompt_limit=40000
+            #    and doubled tier budget max_input_tokens=80000 -> labeled "mid at 40,000", NOT "mid at 80,000".
+            setup("mid_nested", "mid", [{"max_input_tokens": 80000, "benchmark": {"prompt_limit": 40000}}] * 2)
+            # 2. Legacy mid & max exports with ONLY top-level max_input_tokens (tier budget) and no base limit ->
+            #    labeled "mid" / "max", NOT "mid at 80,000" / "max at 400,000".
+            setup("mid_budget_only", "mid", [{"max_input_tokens": 80000, "prompt_limit": 80000}] * 2)
+            setup("max_budget_only", "max", [{"max_input_tokens": 400000}] * 2)
+            # 3. Regular tier with nested benchmark.prompt_limit=40000 -> "regular at 40,000".
+            setup("reg_nested", "regular", [{"benchmark": {"prompt_limit": 40000}}] * 2)
+            # 4. Conflicting base_input_tokens vs benchmark.prompt_limit, conflicting export vs receipt,
+            #    conflicting top-level max_input_tokens vs prompt_limit, and bool values -> no fabricated limit.
+            setup("conflict_bench", "mid", [{"base_input_tokens": 6000, "benchmark": {"prompt_limit": 40000}}] * 2)
+            setup("conflict_exp", "regular", [{"base_input_tokens": 6000}] * 2, exp_limit=40000)
+            setup("conflict_top", "regular", [{"max_input_tokens": 6000, "prompt_limit": 40000}] * 2)
+            setup("bool_val", "regular", [{"base_input_tokens": True, "max_input_tokens": 6000}] * 2)
+            setup("bool_exp", "regular", [{}] * 2, exp_limit=True)
+            setup("zero_base", "regular", [{"base_input_tokens": 0}] * 2)
+            setup("bool_bench", "mid", [{"benchmark": {"prompt_limit": True}}] * 2)
+            setup("zero_bench", "mid", [{"benchmark": {"prompt_limit": 0}}] * 2)
+            setup("bad_top_bool", "regular", [{"max_input_tokens": True}] * 2)
+            setup("bad_top_zero", "regular", [{"prompt_limit": 0}] * 2)
+            setup("bad_exp_good_rec", "regular", [{"base_input_tokens": 6000}] * 2, exp_limit="bad")
+            setup("zero_exp_good_rec", "regular", [{"base_input_tokens": 6000}] * 2, exp_limit=0)
+            setup("conflict_rec_exp", "regular", [{"base_input_tokens": 6000}, {"base_input_tokens": 40000}], exp_limit=40000)
+            setup("partial_rec_exp", "regular", [{"base_input_tokens": 40000}, {}], exp_limit=40000)
+
+            res = self.command(
+                "compare.py", root,
+                "MidNested=mid_nested", "MidBudget=mid_budget_only", "MaxBudget=max_budget_only",
+                "RegNested=reg_nested", "ConflictBench=conflict_bench", "ConflictExp=conflict_exp",
+                "ConflictTop=conflict_top", "BoolVal=bool_val", "BoolExp=bool_exp",
+                "ZeroBase=zero_base", "BoolBench=bool_bench", "ZeroBench=zero_bench",
+                "BadTopBool=bad_top_bool", "BadTopZero=bad_top_zero",
+                "BadExpGoodRec=bad_exp_good_rec", "ZeroExpGoodRec=zero_exp_good_rec",
+                "ConflictRecExp=conflict_rec_exp", "PartialRecExp=partial_rec_exp",
+            )
+            self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+            by_label = {ln.split()[0]: ln for ln in res.stdout.splitlines() if "strict" in ln}
+            self.assertIn("mid at 40,000", by_label["MidNested"])
+            self.assertNotIn("80,000", by_label["MidNested"])
+            self.assertNotIn("mid at", by_label["MidBudget"])
+            self.assertNotIn("80,000", by_label["MidBudget"])
+            self.assertNotIn("max at", by_label["MaxBudget"])
+            self.assertNotIn("400,000", by_label["MaxBudget"])
+            self.assertIn("regular at 40,000", by_label["RegNested"])
+            for no_limit_label, tier_prefix in (
+                ("ConflictBench", "mid at"), ("ConflictExp", "regular at"), ("ConflictTop", "regular at"),
+                ("BoolVal", "regular at"), ("BoolExp", "regular at"), ("ZeroBase", "regular at"),
+                ("BoolBench", "mid at"), ("ZeroBench", "mid at"), ("BadTopBool", "regular at"),
+                ("BadTopZero", "regular at"), ("BadExpGoodRec", "regular at"), ("ZeroExpGoodRec", "regular at"),
+                ("ConflictRecExp", "regular at"), ("PartialRecExp", "regular at"),
+            ):
+                self.assertNotIn(tier_prefix, by_label[no_limit_label], f"{no_limit_label}: {by_label[no_limit_label]}")
+
+            # 5. limits.py resolves the exact same nested mid-tier limit (40,000) and matches the 40k regular baseline.
+            for idx, rev in enumerate(revs):
+                setup(f"r40_{idx}", "regular", [{"base_input_tokens": 40000, "max_input_tokens": 40000}] * 2, rev=rev)
+                setup(f"m40_{idx}", "mid", [{"max_input_tokens": 80000, "benchmark": {"prompt_limit": 40000}}] * 2, rev=rev)
+            lim = self.command("limits.py", root, "40k regular=r40_0,r40_1,r40_2", "40k mid=m40_0,m40_1,m40_2")
+            self.assertEqual((lim.returncode, lim.stderr), (0, ""), lim.stderr)
+            self.assertIn("against 40k regular", lim.stdout)
+            self.assertNotIn("differs in both tier and limit", lim.stdout)
+
+            # 6. Non-positive receipt limits (0) return None (not 0) under strict=False and exit under strict=True.
+            sys.path.insert(0, str(Analysis.SCRIPTS))
+            self.addCleanup(sys.path.remove, str(Analysis.SCRIPTS))
+            import checks
+            for bad_rec, rec_tier in (({"base_input_tokens": 0}, "regular"), ({"benchmark": {"prompt_limit": 0}}, "mid")):
+                self.assertIsNone(checks.receipt_limit(bad_rec, rec_tier, "r", strict=False))
+                with self.assertRaises(SystemExit):
+                    checks.receipt_limit(bad_rec, rec_tier, "r", strict=True)
 
 class Preparation(unittest.TestCase):
     def test_preparing_a_claude_run_without_a_model_stops_before_creating_anything(self):
@@ -8488,6 +8835,271 @@ class Preparation(unittest.TestCase):
             self.assertTrue(existing.is_dir())
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "precious")
 
+    def test_prepare_preserves_trailing_newline_path_and_cleans_up_across_mkdir_signal_window(self):
+        # Findings 1 & 5 (c20): prepare.sh must preserve trailing newlines in the target path so a sibling
+        # without the newline is never written to or deleted on failure, and must track ownership of the
+        # newly created target across the mkdir->path-resolution window so signals immediately after mkdir
+        # still remove the new directory without ever deleting pre-existing directories or symlinks.
+        prepare = Path(run.__file__).with_name("prepare.sh")
+        real_git = shutil.which("git")
+        real_python = sys.executable
+        self.assertIsNotNone(real_git)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            git_mode = tmp_path / "git_mode"
+            py_mode = tmp_path / "py_mode"
+            ready_file = tmp_path / "ready"
+
+            stub_git = bin_dir / "git"
+            stub_git.write_text(
+                "#!/bin/sh\n"
+                f"REAL_GIT={real_git!r}\n"
+                f"MODE=$(cat {str(git_mode)!r} 2>/dev/null || echo fail)\n"
+                f"BENCH={roster.MARTIAN_COMMIT!r}\n"
+                "case \"$*\" in\n"
+                "    *\"/martian fetch\"*)\n"
+                "        if [ \"$MODE\" = fail ]; then\n"
+                "            echo 'simulated fetch error' >&2\n"
+                "            exit 1\n"
+                "        fi\n"
+                "        exit 0\n"
+                "        ;;\n"
+                "    *\"/martian checkout\"*)\n"
+                "        mkdir -p \"$2/offline\"\n"
+                "        exit 0\n"
+                "        ;;\n"
+                "    *\"/martian rev-parse HEAD\"*)\n"
+                "        printf '%s\\n' \"$BENCH\"\n"
+                "        exit 0\n"
+                "        ;;\n"
+                "esac\n"
+                "exec \"$REAL_GIT\" \"$@\"\n",
+                encoding="utf-8",
+            )
+            stub_git.chmod(0o755)
+
+            stub_uv = bin_dir / "uv"
+            stub_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub_uv.chmod(0o755)
+
+            # Wrapper for python3 that can pause inside RESOLVE_PY (immediately after MKDIR_PY created
+            # the directory and BEFORE `created=$work` is assigned) so we can deliver HUP/INT/TERM right
+            # in the post-mkdir window.
+            stub_py = bin_dir / "python3"
+            stub_py.write_text(
+                f"#!{real_python}\n"
+                "import os, sys, time\n"
+                f"mode_path = {str(py_mode)!r}\n"
+                f"ready_path = {str(ready_file)!r}\n"
+                "mode = open(mode_path).read().strip() if os.path.exists(mode_path) else 'normal'\n"
+                "if mode == 'fixed_token' and len(sys.argv) >= 3 and sys.argv[1] == '-c' and 'token_hex' in sys.argv[2]:\n"
+                "    print('a1b2c3d4' * 4)\n"
+                "    sys.exit(0)\n"
+                "if mode == 'pause_resolve' and len(sys.argv) == 3 and sys.argv[1] == '-':\n"
+                "    code = sys.stdin.read()\n"
+                "    if 'realpath' in code:\n"
+                "        open(ready_path, 'w').close()\n"
+                "        time.sleep(30)\n"
+                "    exec(compile(code, '<stdin>', 'exec'), {'__name__': '__main__'})\n"
+                "    sys.exit(0)\n"
+                "if mode == 'pause_after_mkdir' and len(sys.argv) == 4 and sys.argv[1] == '-':\n"
+                "    code = sys.stdin.read()\n"
+                "    if 'os.mkdir' in code:\n"
+                "        code = code.replace(\n"
+                "            'marker = os.path.join(target, \".assay-prepare-owner\")',\n"
+                "            f'open({ready_path!r}, \"w\").close()\\n__import__(\"time\").sleep(0.35)\\nmarker = os.path.join(target, \".assay-prepare-owner\")',\n"
+                "            1,\n"
+                "        )\n"
+                "    sys.argv = sys.argv[1:]\n"
+                "    exec(compile(code, '<stdin>', 'exec'), {'__name__': '__main__'})\n"
+                "    sys.exit(0)\n"
+                "if mode in ('fail_open', 'race_marker') and len(sys.argv) == 4 and sys.argv[1] == '-':\n"
+                "    code = sys.stdin.read()\n"
+                "    if 'os.mkdir' in code:\n"
+                "        if mode == 'fail_open':\n"
+                "            hook = 'import os as _os; _orig_open = _os.open\\n'\n"
+                "            hook += 'def _bad_open(*a, **k): raise OSError(\"disk full\")\\n'\n"
+                "            hook += '_os.open = _bad_open\\n'\n"
+                "        else:\n"
+                "            hook = 'import os as _os; _orig_mkdir = _os.mkdir\\n'\n"
+                "            hook += 'def _raced_mkdir(p):\\n  _orig_mkdir(p)\\n  open(_os.path.join(p, \".assay-prepare-owner\"), \"wb\").write(b\"raced\")\\n'\n"
+                "            hook += '_os.mkdir = _raced_mkdir\\n'\n"
+                "        code = hook + code\n"
+                "    sys.argv = sys.argv[1:]\n"
+                "    exec(compile(code, '<stdin>', 'exec'), {'__name__': '__main__'})\n"
+                "    sys.exit(0)\n"
+                f"os.execv({real_python!r}, [{real_python!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            stub_py.chmod(0o755)
+
+            sub_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+            # 1. Finding 1: target name ending in one or two newlines while sibling without newline exists.
+            sibling = tmp_path / "run"
+            sibling.mkdir()
+            keep = sibling / "precious.txt"
+            keep.write_text("do-not-delete", encoding="utf-8")
+
+            py_mode.write_text("normal", encoding="utf-8")
+            git_mode.write_text("fail", encoding="utf-8")
+            for suffix in ("\n", "\n\n"):
+                nl_target = tmp_path / f"run{suffix}"
+                res_fail = subprocess.run(
+                    ["sh", str(prepare), str(nl_target), "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--help"],
+                    env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+                )
+                self.assertNotEqual(res_fail.returncode, 0)
+                self.assertFalse(nl_target.exists(), f"failed prepare must clean up {nl_target!r}")
+                self.assertTrue(sibling.is_dir(), "sibling without trailing newline must never be deleted")
+                self.assertEqual(sorted(p.name for p in sibling.iterdir()), ["precious.txt"])
+                self.assertEqual(keep.read_text(encoding="utf-8"), "do-not-delete")
+
+            # 2. Finding 1 (success path): target ending in newline writes into exact target and leaves sibling untouched.
+            git_mode.write_text("ok", encoding="utf-8")
+            nl_ok = tmp_path / "run\n"
+            res_ok = subprocess.run(
+                ["sh", str(prepare), str(nl_ok), "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--help"],
+                env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertTrue((nl_ok / "assay-pin.json").is_file())
+            self.assertTrue((nl_ok / "reviewer.json").is_file())
+            self.assertFalse((nl_ok / ".assay-prepare-owner").exists(), "ownership marker must be removed once armed")
+            self.assertEqual(sorted(p.name for p in sibling.iterdir()), ["precious.txt"])
+            shutil.rmtree(nl_ok)
+
+            # 3. Finding 5: HUP/INT/TERM arriving right after MKDIR_PY creates target (during RESOLVE_PY, BEFORE
+            #    created=$work is set) AND while MKDIR_PY itself finishes with signals blocked both clean up target
+            #    and let an immediate retry at the same path succeed.
+            race_target = tmp_path / "race-run"
+            seen_tokens = []
+            for mode_name in ("pause_resolve", "pause_after_mkdir"):
+                py_mode.write_text(mode_name, encoding="utf-8")
+                for sig, expected_rc in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
+                    ready_file.unlink(missing_ok=True)
+                    proc = subprocess.Popen(
+                        ["sh", str(prepare), str(race_target), "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--help"],
+                        env=sub_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    try:
+                        deadline = time.monotonic() + 15.0
+                        while not ready_file.exists() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(ready_file.exists(), f"did not reach {mode_name} for {sig}")
+                        self.assertTrue(race_target.exists())
+                        marker_path = race_target / ".assay-prepare-owner"
+                        if mode_name == "pause_resolve":
+                            self.assertTrue(marker_path.is_file())
+                            tok = marker_path.read_text(encoding="ascii")
+                            self.assertRegex(tok, r"^[0-9a-f]{32}$")
+                            seen_tokens.append(tok)
+                        else:
+                            self.assertFalse(marker_path.exists())
+                        os.killpg(proc.pid, sig)
+                        _, err = proc.communicate(timeout=15)
+                    finally:
+                        if proc.poll() is None:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                            proc.wait(timeout=5)
+                    self.assertEqual(proc.returncode, expected_rc, f"mode={mode_name} sig={sig} err={err!r}")
+                    self.assertFalse(race_target.exists(), f"target leaked on {mode_name}/{sig}")
+
+            # Retrying at the exact same path succeeds after post-mkdir interruption.
+            py_mode.write_text("normal", encoding="utf-8")
+            res_retry = subprocess.run(
+                ["sh", str(prepare), str(race_target), "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--help"],
+                env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertEqual(res_retry.returncode, 0, res_retry.stderr)
+            self.assertTrue((race_target / "assay-pin.json").is_file())
+
+            # 4. Pre-existing targets (empty dir, dir containing a stale .assay-prepare-owner marker, or symlink
+            #    with/without trailing slash) fail at mkdir and are never deleted.
+            stale_dir = tmp_path / "preexisting-with-marker"
+            stale_dir.mkdir()
+            (stale_dir / ".assay-prepare-owner").write_text("old-unrelated-token", encoding="utf-8")
+            res_stale = subprocess.run(
+                ["sh", str(prepare), str(stale_dir), "--provider", "claude", "--model", "claude-sonnet-5-5"],
+                env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertNotEqual(res_stale.returncode, 0)
+            self.assertTrue(stale_dir.is_dir())
+            self.assertEqual((stale_dir / ".assay-prepare-owner").read_text(encoding="utf-8"), "old-unrelated-token")
+
+            real_dir = tmp_path / "real-target"
+            real_dir.mkdir()
+            (real_dir / "keep.txt").write_text("safe", encoding="utf-8")
+            sym_dir = tmp_path / "sym-target"
+            sym_dir.symlink_to(real_dir)
+            self.assertEqual(len(set(seen_tokens)), len(seen_tokens), "each invocation must mint a fresh random owner token")
+            for sym_arg in (str(sym_dir), f"{sym_dir}/"):
+                res_sym = subprocess.run(
+                    ["sh", str(prepare), sym_arg, "--provider", "claude", "--model", "claude-sonnet-5-5"],
+                    env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+                )
+                self.assertNotEqual(res_sym.returncode, 0)
+                self.assertTrue(sym_dir.is_symlink())
+                self.assertTrue((real_dir / "keep.txt").is_file())
+
+            # 5. Binary (non-UTF-8) stale marker never crashes CLEAN_PY with UnicodeDecodeError.
+            bin_stale = tmp_path / "binary-marker-dir"
+            bin_stale.mkdir()
+            (bin_stale / ".assay-prepare-owner").write_bytes(b"\xff\xfe\x00\x80")
+            res_bin = subprocess.run(
+                ["sh", str(prepare), str(bin_stale), "--provider", "claude", "--model", "claude-sonnet-5-5"],
+                env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertNotEqual(res_bin.returncode, 0)
+            self.assertTrue(bin_stale.is_dir())
+            self.assertNotIn("UnicodeDecodeError", res_bin.stderr)
+
+            # 6. Defense-in-depth symlink checks in CLEAN_PY even if a matching token were present:
+            #    symlink target (with or without trailing slash) and symlink .assay-prepare-owner never delete target.
+            fixed = "a1b2c3d4" * 4
+            py_mode.write_text("fixed_token", encoding="utf-8")
+            (real_dir / ".assay-prepare-owner").write_text(fixed, encoding="ascii")
+            for sym_arg in (str(sym_dir), f"{sym_dir}/"):
+                res_sym_tok = subprocess.run(
+                    ["sh", str(prepare), sym_arg, "--provider", "claude", "--model", "claude-sonnet-5-5"],
+                    env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+                )
+                self.assertNotEqual(res_sym_tok.returncode, 0)
+                self.assertTrue(sym_dir.is_symlink(), f"symlink {sym_arg!r} must not be deleted")
+                self.assertTrue((real_dir / "keep.txt").is_file(), f"target of {sym_arg!r} must not be deleted")
+
+            ext_tok = tmp_path / "external-token.txt"
+            ext_tok.write_text(fixed, encoding="ascii")
+            marker_sym_dir = tmp_path / "marker-sym-dir"
+            marker_sym_dir.mkdir()
+            (marker_sym_dir / ".assay-prepare-owner").symlink_to(ext_tok)
+            res_msym = subprocess.run(
+                ["sh", str(prepare), str(marker_sym_dir), "--provider", "claude", "--model", "claude-sonnet-5-5"],
+                env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertNotEqual(res_msym.returncode, 0)
+            self.assertTrue(marker_sym_dir.is_dir(), "O_NOFOLLOW must refuse symlink ownership marker")
+
+            # 7. MKDIR_PY O_EXCL and rollback: marker creation failure or raced pre-existing marker rolls back target.
+            git_mode.write_text("ok", encoding="utf-8")
+            for fail_mode, name, expected_err in (
+                ("fail_open", "rollback-open", "disk full"),
+                ("race_marker", "rollback-race", "FileExistsError"),
+            ):
+                py_mode.write_text(fail_mode, encoding="utf-8")
+                rb_target = tmp_path / name
+                res_rb = subprocess.run(
+                    ["sh", str(prepare), str(rb_target), "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--help"],
+                    env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+                )
+                self.assertNotEqual(res_rb.returncode, 0, f"{fail_mode} must fail")
+                self.assertIn(expected_err, res_rb.stderr)
+                self.assertFalse(rb_target.exists(), f"{fail_mode} must remove {rb_target} during rollback")
+
 
 class Runner(unittest.TestCase):
     @staticmethod
@@ -8533,24 +9145,33 @@ class Runner(unittest.TestCase):
             yield real_run
 
     def tearDown(self):
-        # The runner keeps its roster, its reviewer, tier and limit, and its stop flag in module globals.
+        # The runner keeps its roster, its reviewer, tier, limit, pin, and stop flag in module globals.
         run.cases.clear()
         run.stop.clear()
-        run.tier = run.limit = None
+        run.tier = run.limit = run.pin = None
 
     @staticmethod
     def frozen(folder, reviewer, frozen=None):
         """A run directory frozen for one reviewer, with no review yet."""
         frozen = reviewer if frozen is None else frozen
+        pkg_dir = folder / "reviewer/src/cursor_pr"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        init_bytes = b""
+        (pkg_dir / "__init__.py").write_bytes(init_bytes)
+        init_blob = hashlib.sha1(b"blob 0\0" + init_bytes).hexdigest()
+        pin_data = {"commit": "c" * 40, "tag": None, "blobs": {"__init__.py": init_blob}}
+        pin_text = json.dumps(pin_data)
+        (folder / "assay-pin.json").write_text(pin_text)
         (folder / "manifest.json").write_text(json.dumps([{}] * 50))
         (folder / "golden.json").write_text(json.dumps([]))
         (folder / "overlap.json").write_text(json.dumps({"checked": False, "rosters": [], "overlapping": [], "overlap_free": None}))
         for name, data in (("freeze.json", {"cases": 50, "tier": "regular", "reviewer": frozen, "reviewer_label": "Claude Code",
+                                            "assay_pin_sha256": hashlib.sha256(pin_text.encode()).hexdigest(),
                                             "manifest_sha256": hashlib.sha256((folder / "manifest.json").read_bytes()).hexdigest(),
                                             "golden_sha256": hashlib.sha256((folder / "golden.json").read_bytes()).hexdigest(),
                                             "overlap_sha256": hashlib.sha256((folder / "overlap.json").read_bytes()).hexdigest(),
                                             "benchmark_sha256": {}}),
-                           ("assay-pin.json", {"commit": "c" * 40, "tag": None, "blobs": {}}), ("reviewer.json", reviewer)):
+                           ("reviewer.json", reviewer)):
             (folder / name).write_text(json.dumps(data))
 
     def test_a_manifest_edited_after_preparation_is_refused_before_any_review(self):
@@ -10038,6 +10659,246 @@ class Runner(unittest.TestCase):
             res = subprocess.run([sys.executable, "-X", "utf8=0", "-c", script], env=sub_env, capture_output=True, text=True, encoding="utf-8", timeout=30)
             self.assertEqual(res.returncode, 0, f"stdout={res.stdout!r} stderr={res.stderr!r}")
             self.assertIn("GIT_UTF8_OK", res.stdout)
+
+    def test_runner_verifies_staged_reviewer_source_and_assay_pin_before_reviews(self):
+        # Finding 2 (c20): run.py must verify staged reviewer/src (and assay-pin.json against freeze's
+        # assay_pin_sha256 and assay-source-repo) before checking login or launching reviews, and re-verify
+        # before each case so edits between preparation and review (or mid-run) never execute unverified code.
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "run"
+            folder.mkdir()
+            self.frozen(folder, sonnet)
+            pin = json.loads((folder / "assay-pin.json").read_text())
+
+            # 1. Valid staged source (including clean .egg-info/.dist-info metadata and __pycache__/*.pyc) passes.
+            egg_dir = folder / "reviewer/src/cursor_pr_review.egg-info"
+            egg_dir.mkdir(parents=True)
+            (egg_dir / "PKG-INFO").write_text("Name: cursor-pr-review\n")
+            dist_dir = folder / "reviewer/src/cursor_pr_review-0.1.dist-info"
+            dist_dir.mkdir(parents=True)
+            (dist_dir / "METADATA").write_text("Name: cursor-pr-review\n")
+            pycache = folder / "reviewer/src/cursor_pr/__pycache__"
+            pycache.mkdir()
+            (pycache / "__init__.cpython-312.pyc").write_bytes(b"\x00\x00")
+            self.assertEqual(run.verify_reviewer_source(folder, pin), pin["commit"])
+
+            # 2. Edited file in reviewer/src/cursor_pr -> refused in run.main() before login, lock, or review.
+            init_file = folder / "reviewer/src/cursor_pr/__init__.py"
+            init_file.write_text("# accidental edit\n")
+            with patch.object(run, "root", folder), patch.object(run, "signed_in") as login, \
+                    patch.object(run, "review") as rev, patch.object(sys, "argv", ["run.py"]), \
+                    self.assertRaises(SystemExit) as stopped:
+                run.main()
+            run.cases.clear()
+            self.assertIn("staged reviewer source failed verification", str(stopped.exception))
+            self.assertIn("differs from pinned commit", str(stopped.exception))
+            login.assert_not_called()
+            rev.assert_not_called()
+            self.assertFalse((folder / "review.lock").exists())
+
+            # 3. Tampering BOTH reviewer/src AND assay-pin.json's blobs (keeping commit & tag unchanged) ->
+            #    caught by freeze["assay_pin_sha256"] in both run.main() and export.verified_pin().
+            orig_pin_bytes = (folder / "assay-pin.json").read_bytes()
+            edited_bytes = init_file.read_bytes()
+            tampered_pin = dict(pin, blobs={"__init__.py": hashlib.sha1(b"blob " + str(len(edited_bytes)).encode() + b"\0" + edited_bytes).hexdigest()})
+            (folder / "assay-pin.json").write_text(json.dumps(tampered_pin))
+            with patch.object(run, "root", folder), patch.object(run, "signed_in") as login, \
+                    patch.object(run, "review") as rev, patch.object(sys, "argv", ["run.py"]), \
+                    self.assertRaises(SystemExit) as stopped:
+                run.main()
+            run.cases.clear()
+            self.assertIn("assay-pin.json differs from the frozen Assay revision", str(stopped.exception))
+            login.assert_not_called()
+            rev.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "assay_pin_sha256"):
+                export.verified_pin(folder, json.loads((folder / "freeze.json").read_text()))
+            # Restore original pin and __init__.py.
+            (folder / "assay-pin.json").write_bytes(orig_pin_bytes)
+            init_file.write_bytes(b"")
+            self.assertEqual(run.verify_reviewer_source(folder, pin), pin["commit"])
+
+            # 4. Extra files, unexpected top-level modules, executable files in .egg-info, non-.pyc in __pycache__,
+            #    and symlinks anywhere under reviewer/src are all refused.
+            extra_pkg = folder / "reviewer/src/cursor_pr/extra.py"
+            extra_pkg.write_text("x = 1\n")
+            with self.assertRaisesRegex(ValueError, "differs from pinned commit"):
+                run.verify_reviewer_source(folder, pin)
+            extra_pkg.unlink()
+
+            sitecust = folder / "reviewer/src/sitecustomize.py"
+            sitecust.write_text("print('hijack')\n")
+            with self.assertRaisesRegex(ValueError, "unexpected entry in staged reviewer/src"):
+                run.verify_reviewer_source(folder, pin)
+            sitecust.unlink()
+
+            for bad_name in ("inject.pth", "INJECT.PY"):
+                bad_egg = egg_dir / bad_name
+                bad_egg.write_text("import os\n")
+                with self.assertRaisesRegex(ValueError, "executable Python file"):
+                    run.verify_reviewer_source(folder, pin)
+                bad_egg.unlink()
+
+            outside = root / "outside.py"
+            outside.write_text("")
+            sym_in_egg = egg_dir / "link.txt"
+            sym_in_egg.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "metadata contains symlink"):
+                run.verify_reviewer_source(folder, pin)
+            sym_in_egg.unlink()
+
+            bad_cache = pycache / "evil.py"
+            bad_cache.write_text("x = 1\n")
+            with self.assertRaisesRegex(ValueError, "unexpected file in staged reviewer __pycache__"):
+                run.verify_reviewer_source(folder, pin)
+            bad_cache.unlink()
+
+            sym_in_pkg = folder / "reviewer/src/cursor_pr/link.py"
+            sym_in_pkg.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                run.verify_reviewer_source(folder, pin)
+            sym_in_pkg.unlink()
+
+            fifo_in_pkg = folder / "reviewer/src/cursor_pr/pipe"
+            os.mkfifo(fifo_in_pkg)
+            try:
+                with self.assertRaisesRegex(ValueError, "non-regular file"):
+                    run.verify_reviewer_source(folder, pin)
+            finally:
+                fifo_in_pkg.unlink()
+
+            sym_in_src = folder / "reviewer/src/extra_link"
+            sym_in_src.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                run.verify_reviewer_source(folder, pin)
+            sym_in_src.unlink()
+
+            # Symlinked ancestor directory (reviewer/src/cursor_pr) refused explicitly.
+            sym_run = root / "sym-pkg-run"
+            (sym_run / "reviewer/src").mkdir(parents=True)
+            real_pkg = root / "real-cursor-pr"
+            real_pkg.mkdir()
+            (real_pkg / "__init__.py").write_bytes(b"")
+            (sym_run / "reviewer/src/cursor_pr").symlink_to(real_pkg)
+            with self.assertRaisesRegex(ValueError, "uses a symlink"):
+                run.verify_reviewer_source(sym_run, pin)
+
+            # Invalid pin structures refused cleanly (matching specific validation messages).
+            for bad_pin, pattern in (
+                ("not-a-dict", "JSON object"),
+                ({"commit": "short", "tag": None, "blobs": {"__init__.py": "0" * 40}}, "invalid commit SHA"),
+                ({"commit": "c" * 40, "tag": None, "blobs": {}}, "missing staged reviewer package blobs"),
+                ({"commit": "c" * 40, "tag": None, "blobs": {"__init__.py": "0" * 40, "../escape.py": "0" * 40}}, "invalid blob entry"),
+                ({"commit": "c" * 40, "tag": None, "blobs": {"__init__.py": "0" * 40, "/abs.py": "0" * 40}}, "invalid blob entry"),
+                ({"commit": "c" * 40, "tag": None, "blobs": {"__init__.py": "0" * 40, "a\x00b.py": "0" * 40}}, "invalid blob entry"),
+                ({"commit": "c" * 40, "tag": None, "blobs": {"__init__.py": "not-sha1"}}, "invalid blob entry"),
+            ):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    run.verify_reviewer_source(folder, bad_pin)
+
+            # Non-dict assay-pin.json on a legacy freeze (no assay_pin_sha256) refused cleanly in run.main & export.
+            legacy_run = root / "legacy-nondict-pin"
+            legacy_run.mkdir()
+            self.frozen(legacy_run, sonnet)
+            legacy_freeze = json.loads((legacy_run / "freeze.json").read_text())
+            legacy_freeze.pop("assay_pin_sha256", None)
+            (legacy_run / "freeze.json").write_text(json.dumps(legacy_freeze))
+            (legacy_run / "assay-pin.json").write_text("[]")
+            with patch.object(run, "root", legacy_run), patch.object(run, "signed_in") as login, \
+                    patch.object(run, "review") as rev, patch.object(sys, "argv", ["run.py"]), \
+                    self.assertRaises(SystemExit) as stopped:
+                run.main()
+            run.cases.clear()
+            self.assertIn("not a JSON object", str(stopped.exception))
+            login.assert_not_called()
+            rev.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "must be a JSON object"):
+                export.verified_pin(legacy_run, legacy_freeze)
+
+            # 5. Tagged and untagged verification against assay-source-repo Git tree.
+            src_repo = root / "assay-src"
+            src_repo.mkdir()
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", str(src_repo), *args],
+                    env={"PATH": os.environ["PATH"], "HOME": tmp, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+                    text=True,
+                ).strip()
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.com")
+            (src_repo / "src/cursor_pr").mkdir(parents=True)
+            (src_repo / "src/cursor_pr/__init__.py").write_text("VERSION = '1'\n")
+            git("add", ".")
+            git("commit", "-q", "-m", "v1")
+            git("tag", "v1")
+            c1 = git("rev-parse", "HEAD")
+
+            tagged_run = root / "tagged-run"
+            tagged_run.mkdir()
+            (tagged_run / "reviewer/src/cursor_pr").mkdir(parents=True)
+            (tagged_run / "reviewer/src/cursor_pr/__init__.py").write_text("VERSION = '1'\n")
+            real_pin = run.assay_pin.make_pin(src_repo, c1, "v1")
+            # Tagged run without assay-source-repo (or with a directory or symlink) is refused.
+            with self.assertRaisesRegex(ValueError, "missing assay-source-repo"):
+                run.verify_reviewer_source(tagged_run, real_pin)
+            (tagged_run / "assay-source-repo").mkdir()
+            with self.assertRaisesRegex(ValueError, "missing assay-source-repo"):
+                run.verify_reviewer_source(tagged_run, real_pin)
+            (tagged_run / "assay-source-repo").rmdir()
+            real_source_file = root / "real-source-repo-file"
+            real_source_file.write_text(str(src_repo) + "\n")
+            (tagged_run / "assay-source-repo").symlink_to(real_source_file)
+            with self.assertRaisesRegex(ValueError, "must not be a symlink"):
+                run.verify_reviewer_source(tagged_run, real_pin)
+            with self.assertRaisesRegex(ValueError, "must not be a symlink"):
+                run.verify_reviewer_source(tagged_run, dict(real_pin, tag=None))
+            (tagged_run / "assay-source-repo").unlink()
+            (tagged_run / "assay-source-repo").write_text(str(src_repo) + "\n")
+            self.assertEqual(run.verify_reviewer_source(tagged_run, real_pin), c1)
+            # Moving the tag to a new commit is refused by verify_tree.
+            (src_repo / "src/cursor_pr/__init__.py").write_text("VERSION = '2'\n")
+            git("add", ".")
+            git("commit", "-q", "-m", "v2")
+            git("tag", "-f", "v1")
+            with self.assertRaisesRegex(ValueError, "differs from its Git tree or release tag"):
+                run.verify_reviewer_source(tagged_run, real_pin)
+            # Untagged pin: verified against local assay-source-repo when present, and standalone when absent.
+            untagged_pin = dict(real_pin, tag=None)
+            self.assertEqual(run.verify_reviewer_source(tagged_run, untagged_pin), c1)
+            tampered_untagged = dict(untagged_pin, blobs={"__init__.py": "f" * 40})
+            with self.assertRaisesRegex(ValueError, "differs from its Git tree"):
+                run.verify_reviewer_source(tagged_run, tampered_untagged)
+            (tagged_run / "assay-source-repo").write_text(str(root / "moved-elsewhere") + "\n")
+            self.assertEqual(run.verify_reviewer_source(tagged_run, untagged_pin), c1)
+
+            # 6. Mid-run tamper: editing reviewer/src after run.main() startup and before review.py launches
+            #    is caught in _review(), sets stop, and never executes review.py.
+            case0 = {"nwo": "octo/cat", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
+            launched_review = []
+            def fake_proc(cmd, **kwargs):
+                if cmd[0] == "git":
+                    if "worktree" in cmd and "add" in cmd:
+                        # Tamper reviewer/src during checkout before review.py starts.
+                        init_file.write_text("# mid-run edit\n")
+                    return 0
+                launched_review.append(cmd)
+                return 0
+            run.cases[:] = [case0]
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                        patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                        patch.object(run, "pin", pin), patch.object(run, "fetch"), \
+                        self.patch_runner_procs(fake_proc), \
+                        self.assertRaisesRegex(RuntimeError, "staged reviewer verification failed before case 0"):
+                    run._review(0)
+            finally:
+                run.cases.clear()
+                run.pin = None
+            self.assertEqual(launched_review, [])
+            self.assertTrue(run.stop.is_set())
 
 
 if __name__ == "__main__":
