@@ -694,6 +694,90 @@ class Roster(unittest.TestCase):
                              own_judges=["Claude-Opus-4-5", "claude-opus-4-5"])
             self.assertIn("judges share a results folder", str(stopped.exception.code))
 
+    def test_unusable_development_roster_rows_are_refused(self):
+        # Finding 5 (c17): development rosters that are empty or contain rows without a usable
+        # repository+PR number or 40-hex head commit must be refused rather than recording checked=True.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "dev.json")
+            bad_rosters = [
+                [],
+                {"cases": []},
+                [{"url": "https://github.com/octo/cat/pull/1"}],
+                {"cases": [{"url": "https://github.com/octo/cat/pull/1"}]},
+                [{}],
+                [{"nwo": "octo/cat"}],
+                [{"pr_number": 1}],
+                [{"nwo": "octo/cat", "pr_number": 0}],
+                [{"nwo": "octo/cat", "pr_number": -5}],
+                [{"nwo": "octo/cat", "pr_number": True}],
+                [{"nwo": "octo/cat", "pr_number": False}],
+                [{"nwo": "octo/cat", "pr_number": ""}],
+                [{"nwo": "octo/cat", "pr_number": "0"}],
+                [{"nwo": "octo/cat", "pr_number": "abc"}],
+                [{"nwo": "octo/cat", "pr_number": "\u0661"}],
+                [{"nwo": "not-a-repo", "pr_number": 1}],
+                [{"nwo": "https://github.com/octo/cat/pull/1", "pr_number": 1}],
+                [{"nwo": "https://gitlab.com/octo/cat", "pr_number": 1}],
+                [{"nwo": 123, "repo": "octo/cat", "pr_number": 1}],
+                [{"head": "abcdef1"}],
+                [{"head": "a" * 39}],
+                [{"head": "a" * 41}],
+                [{"head": "a" * 63}],
+                [{"head": "a" * 65}],
+                [{"head": "z" * 40}],
+                [{"head": ""}],
+                [{"head": 123}],
+                [{"base": "a" * 40}],
+                [{"nwo": "octo/cat", "pr_number": 1}, {"url": "https://github.com/octo/cat/pull/2"}],
+            ]
+            for content in bad_rosters:
+                path.write_text(json.dumps(content))
+                with self.subTest(content=content), self.assertRaises(SystemExit):
+                    roster.roster_cases(path)
+            # Error names the offending case index when a later row is unusable.
+            path.write_text(json.dumps([{"nwo": "octo/cat", "pr_number": 1}, {"url": "https://github.com/octo/cat/pull/2"}]))
+            with self.assertRaises(SystemExit) as stopped:
+                roster.roster_cases(path)
+            self.assertIn("case 1", str(stopped.exception.code))
+
+            # roster.build refuses an unusable URL-only roster and does NOT publish overlap.json or freeze.json.
+            martian, run_dir = Path(tmp, "martian"), Path(tmp, "run")
+            benchmark(martian)
+            run_dir.mkdir()
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            url_only = Path(tmp, "url-only.json")
+            url_only.write_text(json.dumps({"cases": [{"url": "https://github.com/octo/cat/pull/1"}]}))
+            with on_github(), self.assertRaises(SystemExit):
+                roster.build(run_dir, martian, [url_only], "regular", ["openai/gpt-5.2"])
+            self.assertFalse((run_dir / "overlap.json").exists())
+            self.assertFalse((run_dir / "freeze.json").exists())
+
+            # Valid row forms are accepted and match in overlap().
+            head_sha = "a" * 40
+            # Non-string object whose str() happens to match owner/repo is still refused by _row_pr_id.
+            self.assertIsNone(roster._row_pr_id({"nwo": Path("octo/cat"), "pr_number": 1}))
+            valid_rows = [
+                {"head": head_sha},
+                {"head": head_sha.upper()},
+                {"head": "c" * 64},
+                {"repo": "HTTPS://GitHub.com/Octo/Cat.GIT", "number": "09"},
+                {"nwo": " https://github.com/Octo/Cat/ ", "pr_number": 1},
+                {"nwo": "", "repo": "octo/cat", "pr_number": None, "number": 2},
+                {"nwo": "octo/cat", "pr_number": 3, "head": "short"},
+            ]
+            path.write_text(json.dumps({"cases": valid_rows}))
+            parsed = roster.roster_cases(path)
+            self.assertEqual(parsed, valid_rows)
+            case_ref = {"nwo": "octo/cat", "pr_number": 9, "head": head_sha, "original": None}
+            self.assertEqual(roster.overlap(case_ref, valid_rows[0]), "commit")
+            self.assertEqual(roster.overlap(case_ref, valid_rows[1]), "commit")
+            self.assertEqual(roster.overlap(case_ref, valid_rows[3]), "repository and PR number")
+            case_p2 = {"nwo": "octo/cat", "pr_number": 2, "head": "b" * 40, "original": None}
+            self.assertEqual(roster.overlap(case_p2, valid_rows[5]), "repository and PR number")
+            case_sha256 = {"nwo": "other/repo", "pr_number": 99, "head": "c" * 64, "original": None}
+            self.assertEqual(roster.overlap(case_sha256, valid_rows[2]), "commit")
+
 
 def reviewed(run_dir, key, findings, agent, state="reviewed", tier="regular"):
     report = {"state": state, "findings": findings, "benchmark": {
@@ -1579,7 +1663,7 @@ class Scoring(unittest.TestCase):
             self.assertEqual((judged["all_cases"]["cases"], judged["all_cases"]["unjudged"]), (2, 48))
             self.assertEqual((judged["all_cases"]["profiles"]["core"]["tp"], judged["all_cases"]["profiles"]["core"]["fp"]), (2, 2))
             self.assertEqual(judged["endpoint"], "https://judge.invalid/v1")
-            self.assertIn("| openai_gpt-5.2 | 2 | core | 2 | 2 | 0 | 50.0% | 0.0% | 50.0% |", (run_dir / "results.md").read_text())
+            self.assertIn("| openai_gpt-5.2 | 2 | 48 | 0 | core | 2 | 2 | 0 | 50.0% | 0.0% | 50.0% |", (run_dir / "results.md").read_text())
             # A command already scoring this judge holds its lock: its saved judgments are not read
             # beside it, and no report is written.
             (folder / "evaluations.json").write_text(json.dumps(saved))
@@ -1744,8 +1828,8 @@ class Scoring(unittest.TestCase):
                              {"openai_gpt-5.2": True, "anthropic_claude-opus-4-5-20251101": False,
                               "anthropic_claude-sonnet-4-5-20250929": True})
             text = (run_dir / "results.md").read_text()
-            self.assertIn("| openai_gpt-5.2 | 2 | core | 2 | 2 | 0 | 50.0% | 0.0% | 50.0% |", text)
-            self.assertIn("| anthropic_claude-opus-4-5-20251101 | not scored | | | | | | | |", text)
+            self.assertIn("| openai_gpt-5.2 | 2 | 48 | 0 | core | 2 | 2 | 0 | 50.0% | 0.0% | 50.0% |", text)
+            self.assertIn("| anthropic_claude-opus-4-5-20251101 | not scored | | | | | | | | | |", text)
             # The judge called as the benchmark calls its own is compared with the published tools, the
             # other is left out with the reason, the report names both endpoints, and the table holds
             # the one judge compared.
@@ -1844,8 +1928,8 @@ class Scoring(unittest.TestCase):
             self.assertNotIn("published_core_omitted", results["judges"]["openai_gpt-5.2"])
             self.assertIn("openai_gpt-5.2: the benchmark publishes no results for this judge.\n", (run_dir / "results.md").read_text())
             self.assertNotIn("| Tool |", (run_dir / "results.md").read_text())
-            self.assertIn("| openai_gpt-5.2 | 50 | core | 50 | 50 | 0 | 50.0% | 0.0% | 50.0% |", (run_dir / "results.md").read_text())
-            self.assertIn("| openai_gpt-5.2 | 49 (overlap-free) | core | 49 | 49 | 0 | 50.0% | 0.0% | 50.0% |",
+            self.assertIn("| openai_gpt-5.2 | 50 | 0 | 0 | core | 50 | 50 | 0 | 50.0% | 0.0% | 50.0% |", (run_dir / "results.md").read_text())
+            self.assertIn("| openai_gpt-5.2 | 49 (overlap-free) | 0 | 0 | core | 49 | 49 | 0 | 50.0% | 0.0% | 50.0% |",
                           (run_dir / "results.md").read_text())
             # An export made from another roster, golden links or benchmark, as one copied in from
             # another run, is not scored.
@@ -4279,6 +4363,390 @@ class Scoring(unittest.TestCase):
                 r_bad = json.loads((run_dir / "results.json").read_text())
                 self.assertEqual(list(r_bad["judges"]), [gpt_name], f"merged with bad_val={bad_val!r}")
 
+    def test_own_judge_ask_uses_utf8_encoding_under_ascii_locale(self):
+        # Finding 2 (c17): own_judge.ask passes encoding="utf-8" to subprocess.run so non-ASCII prompts
+        # and CLI outputs work even under an ASCII locale (LC_ALL=C) with UTF-8 mode disabled.
+        seen_kwargs = {}
+
+        def fake_run(command, **kwargs):
+            seen_kwargs.update(kwargs)
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"is_error": False, "result": "ok — café"}), stderr="")
+
+        with patch.object(own_judge.subprocess, "run", side_effect=fake_run):
+            out = own_judge.ask("Prompt with café — 日本語", "claude-sonnet-5-5", 30)
+        self.assertEqual(out, "ok — café")
+        self.assertEqual(seen_kwargs.get("encoding"), "utf-8")
+        self.assertTrue(seen_kwargs.get("text"))
+
+        # End-to-end real subprocess under LC_ALL=C + PYTHONUTF8=0 + `-X utf8=0` with a stub `claude`.
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_dir = Path(tmp, "bin")
+            stub_dir.mkdir()
+            stub = stub_dir / "claude"
+            stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "raw = sys.stdin.buffer.read().decode('utf-8')\n"
+                "if '--model' in sys.argv and sys.argv[sys.argv.index('--model') + 1] == 'fail-model':\n"
+                "    sys.stderr.buffer.write('err: naïve ✗\\n'.encode('utf-8'))\n"
+                "    sys.exit(2)\n"
+                "sys.stdout.buffer.write(json.dumps({'is_error': False, 'result': 'echo:' + raw}, ensure_ascii=False).encode('utf-8'))\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            rig_dir = Path(__file__).resolve().parent
+            rb_dir = rig_dir.parent / "reviewbench-219"
+            child_env = {
+                "PATH": f"{stub_dir}:{os.environ.get('PATH', '')}",
+                "LC_ALL": "C",
+                "LANG": "C",
+                "LC_CTYPE": "C",
+                "PYTHONUTF8": "0",
+                "HOME": os.environ.get("HOME", tmp),
+            }
+            probe = (
+                f"import locale, sys; sys.path[:0] = [{str(rig_dir)!r}, {str(rb_dir)!r}]; "
+                "assert locale.getpreferredencoding(False).upper() in ('ASCII', 'US-ASCII', 'ANSI_X3.4-1968'), "
+                "locale.getpreferredencoding(False); "
+                "import own_judge; "
+                "out = own_judge.ask('Review café — 日本語 🚀', 'claude-sonnet-5-5', 30, system_prompt='Sys: résumé'); "
+                "assert out == 'echo:Review café — 日本語 🚀', repr(out); "
+                "big_sys = 'Système 日本語 ' * 3000; "
+                "out2 = own_judge.ask('Body café', 'claude-sonnet-5-5', 30, system_prompt=big_sys); "
+                "assert out2 == 'echo:Body café', repr(out2)"
+            )
+            res = subprocess.run([sys.executable, "-X", "utf8=0", "-c", probe], env=child_env, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+
+            # Non-ASCII stderr on failure also decodes cleanly under ASCII locale.
+            probe_err = (
+                f"import sys; sys.path[:0] = [{str(rig_dir)!r}, {str(rb_dir)!r}]; "
+                "import own_judge\n"
+                "try:\n"
+                "    own_judge.ask('café', 'fail-model', 30)\n"
+                "except RuntimeError as e:\n"
+                "    assert 'naïve ✗' in str(e), repr(str(e))\n"
+                "else:\n"
+                "    raise AssertionError('expected RuntimeError')\n"
+            )
+            res_err = subprocess.run([sys.executable, "-X", "utf8=0", "-c", probe_err], env=child_env, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(res_err.returncode, 0, f"stdout={res_err.stdout!r} stderr={res_err.stderr!r}")
+
+    def test_judges_stage_private_verified_golden_comments_not_symlink(self):
+        # Finding 3 (c17): both score.judge and own_judge.judge must write verified golden comment
+        # bytes into each judge's private stage directory (never symlinking scoring/golden_comments),
+        # so edits to scoring/golden_comments or the checkout after copy_golden cannot alter verdicts.
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian, tool, data = self.exported(tmp, judges=["openai/gpt-5.2"], own_judges=["claude-sonnet-5-5"])
+            freeze = json.loads((run_dir / "freeze.json").read_text())
+            exported = json.loads((run_dir / "export.json").read_text())
+            orig_one = (martian / "offline/golden_comments/one.json").read_bytes()
+            orig_two = (martian / "offline/golden_comments/two.json").read_bytes()
+
+            # 1. Endpoint judge: tamper with scoring/golden_comments AND martian checkout right after copy_golden,
+            #    and even delete scoring/golden_comments between step 1 and step 2.
+            real_copy_ep = score.copy_golden
+
+            def copy_then_tamper_ep(m, r, freeze=None):
+                entries = real_copy_ep(m, r, freeze=freeze)
+                (r / "scoring/golden_comments/one.json").write_text("[]")
+                (r / "scoring/golden_comments/rogue.json").write_text("[]")
+                (m / "offline/golden_comments/one.json").write_text("[]")
+                return entries
+
+            ep_seen = []
+
+            def ep_steps(command, **options):
+                stage = Path(options["cwd"])
+                gdir = stage / "golden_comments"
+                ep_seen.append({
+                    "step": command[2],
+                    "is_symlink": gdir.is_symlink(),
+                    "names": sorted(p.name for p in gdir.iterdir()),
+                    "one": (gdir / "one.json").read_bytes(),
+                    "two": (gdir / "two.json").read_bytes(),
+                })
+                if len(ep_seen) == 1:
+                    shutil.rmtree(run_dir / "scoring/golden_comments")
+                folder = stage.resolve() / "results/openai_gpt-5.2"
+                (folder / "evaluations.json").write_text(json.dumps({next(iter(data)): {tool: {"tp": 1, "fp": 0}}}))
+
+            try:
+                with patch.object(score, "copy_golden", side_effect=copy_then_tamper_ep), \
+                        patch.object(score.subprocess, "run", side_effect=ep_steps), \
+                        patch.dict(os.environ, {"MARTIAN_API_KEY": "k", "MARTIAN_BASE_URL": "https://judge.invalid/v1"}):
+                    score.judge(run_dir, martian, "openai/gpt-5.2", tool, data, exported=exported, freeze=freeze)
+            finally:
+                (martian / "offline/golden_comments/one.json").write_bytes(orig_one)
+            self.assertEqual(len(ep_seen), 2)
+            for row in ep_seen:
+                self.assertFalse(row["is_symlink"], row)
+                self.assertEqual(row["names"], ["one.json", "two.json"])
+                self.assertEqual(row["one"], orig_one)
+                self.assertEqual(row["two"], orig_two)
+
+            # 2. Subscription judge: tamper right after copy_golden and between dedup and judge_comments.
+            (martian / "offline/code_review_benchmark/step2_5_dedup_candidates.py").write_text(
+                "import json\nfrom pathlib import Path\n"
+                "class DedupLLM: pass\n"
+                "async def main():\n"
+                "    g = Path('golden_comments')\n"
+                "    assert not g.is_symlink(), 'golden_comments must not be a symlink'\n"
+                "    assert sorted(p.name for p in g.iterdir()) == ['one.json', 'two.json']\n"
+                "    Path('results/claude-sonnet-5-5/step1_seen.bin').write_bytes((g / 'one.json').read_bytes())\n"
+            )
+            (martian / "offline/code_review_benchmark/step3_judge_comments.py").write_text(
+                "import json\nfrom pathlib import Path\n"
+                "class LLMJudge: pass\n"
+                "BENCHMARK_DATA_FILE = Path('results/benchmark_data.json')\n"
+                "async def main():\n"
+                "    g = Path('golden_comments')\n"
+                "    assert not g.is_symlink(), 'golden_comments must not be a symlink'\n"
+                "    assert sorted(p.name for p in g.iterdir()) == ['one.json', 'two.json']\n"
+                "    Path('results/claude-sonnet-5-5/step2_seen.bin').write_bytes((g / 'one.json').read_bytes())\n"
+                "    Path('results/claude-sonnet-5-5/evaluations.json').write_text('{}')\n"
+            )
+            # Re-pin step digests in freeze + export for our test step bodies.
+            freeze["benchmark_sha256"][roster.STEP_DEDUP] = roster.digest(martian / roster.STEP_DEDUP)
+            freeze["benchmark_sha256"][roster.STEP_JUDGE] = roster.digest(martian / roster.STEP_JUDGE)
+            (run_dir / "freeze.json").write_text(json.dumps(freeze))
+            exported["benchmark_sha256"] = dict(freeze["benchmark_sha256"])
+            (run_dir / "export.json").write_text(json.dumps(exported))
+
+            real_copy_oj = own_judge.copy_golden
+
+            def copy_then_tamper_oj(m, r, freeze=None):
+                entries = real_copy_oj(m, r, freeze=freeze)
+                (r / "scoring/golden_comments/one.json").write_text("[]")
+                (r / "scoring/golden_comments/rogue.json").write_text("[]")
+                (m / "offline/golden_comments/one.json").write_text("[]")
+                return entries
+
+            args = argparse.Namespace(concurrency=2, timeout=5)
+            try:
+                with patch.object(own_judge, "copy_golden", side_effect=copy_then_tamper_oj):
+                    own_judge.judge(run_dir, martian, "claude-sonnet-5-5", tool, data, args, exported=exported, freeze=freeze)
+            finally:
+                (martian / "offline/golden_comments/one.json").write_bytes(orig_one)
+            oj_folder = run_dir / "scoring/results/claude-sonnet-5-5"
+            self.assertEqual((oj_folder / "step1_seen.bin").read_bytes(), orig_one)
+            self.assertEqual((oj_folder / "step2_seen.bin").read_bytes(), orig_one)
+
+            # 3. staged_export with explicit empty golden_entries=[] creates an empty private dir (never symlinks shared).
+            (run_dir / "scoring/golden_comments").mkdir(parents=True, exist_ok=True)
+            (run_dir / "scoring/golden_comments/shared.json").write_text("[]")
+            with score.staged_export(run_dir, oj_folder, "claude-sonnet-5-5", data, golden_entries=[]) as stage:
+                gdir = stage / "golden_comments"
+                self.assertFalse(gdir.is_symlink())
+                self.assertEqual(list(gdir.iterdir()), [])
+            with score.staged_export(run_dir, oj_folder, "claude-sonnet-5-5", data,
+                                     golden_entries=[(Path("nested/sub.json"), b"[1]")]) as stage:
+                gdir = stage / "golden_comments"
+                self.assertFalse(gdir.is_symlink())
+                self.assertEqual((gdir / "nested/sub.json").read_bytes(), b"[1]")
+
+            # 4. staged_export with golden_entries=None preserves the legacy symlink fallback.
+            with score.staged_export(run_dir, oj_folder, "claude-sonnet-5-5", data) as stage:
+                gdir = stage / "golden_comments"
+                self.assertTrue(gdir.is_symlink())
+                self.assertEqual(gdir.resolve(), (run_dir / "scoring/golden_comments").resolve())
+
+            # 5. score.judge without freeze.json still stages private non-symlink golden_comments.
+            legacy_run = Path(tmp, "legacy-run")
+            (legacy_run / "scoring/results").mkdir(parents=True)
+            (legacy_run / "export.json").write_text("{}")
+            leg_seen = []
+
+            def leg_steps(command, **options):
+                gdir = Path(options["cwd"]) / "golden_comments"
+                leg_seen.append((gdir.is_symlink(), (gdir / "one.json").read_bytes()))
+                (Path(options["cwd"]).resolve() / "results/openai_gpt-5.2/evaluations.json").write_text("{}")
+
+            with patch.object(score.subprocess, "run", side_effect=leg_steps), \
+                    patch.dict(os.environ, {"MARTIAN_API_KEY": "k", "MARTIAN_BASE_URL": "https://judge.invalid/v1"}):
+                score.judge(legacy_run, martian, "openai/gpt-5.2", tool, data, freeze=None)
+            self.assertEqual(leg_seen, [(False, orig_one), (False, orig_one)])
+
+            # 6. copy_golden without freeze raises FileNotFoundError if source directory is missing.
+            with self.assertRaises(FileNotFoundError):
+                score.copy_golden(Path(tmp, "no-martian"), run_dir)
+
+    def test_score_markdown_shows_unjudged_and_judge_errors_per_scope(self):
+        # Finding 4 (c17): score.markdown must surface both unjudged counts and judge-error counts
+        # beside every scope's metrics (including when 0 cases were judged so profile rows are empty).
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian, tool, data = self.exported(tmp, overlapping=1, judges=["openai/gpt-5.2", "anthropic/claude-sonnet-4-5-20250929"])
+            exported = json.loads((run_dir / "export.json").read_text())
+            urls, free = score.scopes(run_dir)
+            overlapping_url = next(u for u in urls if u not in free)
+            free_urls = list(free)
+            evals = {}
+            for u in urls:
+                evals[u] = {tool: {"tp": 1, "fp": 0, "errors_count": 0}}
+            # Overlapping case has judge errors (not skipped); one overlap-free case also has judge errors;
+            # another overlap-free case is skipped (unjudged).
+            evals[overlapping_url][tool]["errors_count"] = 2
+            evals[free_urls[0]][tool]["errors_count"] = 1
+            evals[free_urls[1]][tool] = {"skipped": True}
+            # Second judge skipped every single case -> 0 judged, 50 unjudged (49 overlap-free), empty profiles.
+            all_skipped = {u: {tool: {"skipped": True}} for u in urls}
+            results = score.results_for(
+                run_dir, martian, tool,
+                ["openai/gpt-5.2", "anthropic/claude-sonnet-4-5-20250929"],
+                exported,
+                {
+                    "openai_gpt-5.2": (evals, {"model": "openai/gpt-5.2", "base_url": "https://judge.invalid/v1"}),
+                    "anthropic_claude-sonnet-4-5-20250929": (all_skipped, {"model": "anthropic/claude-sonnet-4-5-20250929",
+                                                                           "base_url": "https://judge.invalid/v1"}),
+                },
+            )
+            md = score.markdown(results)
+            self.assertIn("| Judge | Cases | Unjudged | Judge errors | Profile | TP | FP | FN | Precision | Recall | F1 |", md)
+            self.assertIn("|---|---|---|---|---|---|---|---|---|---|---|", md)
+            # all_cases: 49 judged, 1 unjudged, 2 cases with judge errors.
+            self.assertIn("| openai_gpt-5.2 | 49 | 1 | 2 | core |", md)
+            # overlap_free: 48 judged, 1 unjudged, 1 case with judge errors (overlapping error excluded).
+            self.assertIn("| openai_gpt-5.2 | 48 (overlap-free) | 1 | 1 | core |", md)
+            # All-skipped judge reports 0 judged and 50/49 unjudged in both scopes.
+            self.assertIn("| anthropic_claude-sonnet-4-5-20250929 | 0 | 50 | 0 | core |", md)
+            self.assertIn("| anthropic_claude-sonnet-4-5-20250929 | 0 (overlap-free) | 49 | 0 | core |", md)
+            # When real score_tools returns None for every profile (empty subset), markdown still emits
+            # the scope's cases/unjudged/errors row instead of dropping the judge from the table.
+            empty_profiles = json.loads(json.dumps(results))
+            for sc in ("all_cases", "overlap_free"):
+                empty_profiles["judges"]["anthropic_claude-sonnet-4-5-20250929"][sc]["profiles"] = {
+                    p: None for p in score.PROFILES
+                }
+            self.assertNotIn("| openai_gpt-5.2 | 49 | 1 | 2 | | | | | | | |", md)
+            md_empty = score.markdown(empty_profiles)
+            self.assertIn("| anthropic_claude-sonnet-4-5-20250929 | 0 | 50 | 0 | | | | | | | |", md_empty)
+            self.assertIn("| anthropic_claude-sonnet-4-5-20250929 | 0 (overlap-free) | 49 | 0 | | | | | | | |", md_empty)
+            # Scope missing optional unjudged / with_judge_errors keys (or None) defaults cleanly to 0.
+            minimal = json.loads(json.dumps(results))
+            minimal["judges"]["openai_gpt-5.2"]["all_cases"].pop("unjudged")
+            minimal["judges"]["openai_gpt-5.2"]["all_cases"]["with_judge_errors"] = None
+            md_min = score.markdown(minimal)
+            self.assertIn("| openai_gpt-5.2 | 49 | 0 | 0 | core |", md_min)
+
+    def test_first_publication_and_link_never_expose_partial_pair(self):
+        # Finding 6 (c17): first publish_pair and first link_report_pair must install both public
+        # symlinks before creating .<stem>.current, so an interruption between JSON and MD never
+        # leaves results.json readable without results.md.
+        orig_ensure = roster._ensure_symlink
+        orig_replace = roster.os.replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = {"cases": 50, "version": "first"}
+            md_body = "# First report\n"
+            gen = roster.report_generation(rec, md_body)
+            j_text = json.dumps(rec | {"report_generation": gen}) + "\n"
+            m_text = f"{md_body}\nReport generation: `{gen}`\n"
+
+            # 1. Fresh publish_pair interrupted after results.json symlink and before results.md symlink.
+            d = Path(tmp, "fresh-pub")
+            d.mkdir()
+
+            def fail_on_md(link_path, target):
+                if Path(link_path).name == "results.md":
+                    raise KeyboardInterrupt("interrupted after json symlink")
+                return orig_ensure(link_path, target)
+
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_md), self.assertRaises(KeyboardInterrupt):
+                roster.publish_pair(d, "results", j_text, m_text, gen)
+            self.assertFalse((d / "results.json").exists())
+            self.assertFalse((d / "results.md").exists())
+            self.assertFalse((d / ".results.current").is_symlink())
+            self.assertEqual(list((d / ".results.generations").iterdir()), [])
+            with self.assertRaises(FileNotFoundError):
+                roster.read_report_pair(d / "results.json", d / "results.md")
+
+            # Retrying completes cleanly and exposes both files atomically.
+            events = []
+
+            def trace_ensure(link_path, target):
+                events.append(("ensure", Path(link_path).name))
+                return orig_ensure(link_path, target)
+
+            def trace_replace(src, dst):
+                if Path(dst).name == ".results.current":
+                    events.append(("replace", ".results.current"))
+                return orig_replace(src, dst)
+
+            with patch.object(roster, "_ensure_symlink", side_effect=trace_ensure), \
+                    patch.object(roster.os, "replace", side_effect=trace_replace):
+                roster.publish_pair(d, "results", j_text, m_text, gen)
+            self.assertLess(events.index(("ensure", "results.md")), events.index(("replace", ".results.current")))
+            got_rec, got_md, got_gen = roster.read_report_pair(d / "results.json", d / "results.md")
+            self.assertEqual((got_rec["version"], got_gen), ("first", gen))
+            self.assertIn("# First report", got_md)
+
+            # 2. Fresh publish_pair with an orphaned stale .results.current symlink unlinks it before installing links.
+            d_stale = Path(tmp, "stale-current")
+            d_stale.mkdir()
+            old_dir = d_stale / ".results.generations/old-gen"
+            old_dir.mkdir(parents=True)
+            (old_dir / "results.json").write_text(json.dumps({"cases": 1, "version": "stale"}))
+            (old_dir / "results.md").write_text("# Stale\n")
+            os.symlink(".results.generations/old-gen", d_stale / ".results.current")
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_md), self.assertRaises(KeyboardInterrupt):
+                roster.publish_pair(d_stale, "results", j_text, m_text, gen)
+            self.assertFalse((d_stale / "results.json").exists())
+            self.assertFalse((d_stale / "results.md").exists())
+            self.assertFalse((d_stale / ".results.current").is_symlink())
+
+            # 3. Fresh link_report_pair interrupted after own-results.json symlink and before own-results.md symlink.
+            root = Path(tmp, "fresh-link")
+            jdir = root / "scoring/results/claude-sonnet-5-5"
+            jdir.mkdir(parents=True)
+            roster.publish_pair(jdir, "own-results", j_text, m_text, gen)
+
+            def fail_on_own_md(link_path, target):
+                if Path(link_path).name == "own-results.md":
+                    raise KeyboardInterrupt("interrupted after own json symlink")
+                return orig_ensure(link_path, target)
+
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_own_md), self.assertRaises(KeyboardInterrupt):
+                roster.link_report_pair(root, "own-results", "scoring/results/claude-sonnet-5-5/.own-results.current")
+            self.assertFalse((root / "own-results.json").exists())
+            self.assertFalse((root / "own-results.md").exists())
+            self.assertFalse((root / ".own-results.current").is_symlink())
+
+            # Also verify orphaned stale .own-results.current is cleared before first link in a clean root.
+            root_stale = Path(tmp, "fresh-link-stale")
+            jdir_stale = root_stale / "scoring/results/claude-sonnet-5-5"
+            jdir_stale.mkdir(parents=True)
+            roster.publish_pair(jdir_stale, "own-results", j_text, m_text, gen)
+            os.symlink("scoring/results/claude-sonnet-5-5/.own-results.current", root_stale / ".own-results.current")
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_own_md), self.assertRaises(KeyboardInterrupt):
+                roster.link_report_pair(root_stale, "own-results", "scoring/results/claude-sonnet-5-5/.own-results.current")
+            self.assertFalse((root_stale / "own-results.json").exists())
+            self.assertFalse((root_stale / "own-results.md").exists())
+            self.assertFalse((root_stale / ".own-results.current").is_symlink())
+
+            # Retry links both cleanly.
+            roster.link_report_pair(root, "own-results", "scoring/results/claude-sonnet-5-5/.own-results.current")
+            got_r, _, got_g = roster.read_report_pair(root / "own-results.json", root / "own-results.md")
+            self.assertEqual((got_r["version"], got_g), ("first", gen))
+
+            # 4. Updating an already-canonical pair via publish_pair or link_report_pair NEVER unlinks .current.
+            rec2 = {"cases": 50, "version": "second"}
+            gen2 = roster.report_generation(rec2, "# Second report\n")
+            j_text2 = json.dumps(rec2 | {"report_generation": gen2}) + "\n"
+            m_text2 = f"# Second report\n\nReport generation: `{gen2}`\n"
+            unlinked = []
+            orig_unlink = Path.unlink
+
+            def watch_unlink(self_path, *a, **k):
+                unlinked.append(self_path.name)
+                return orig_unlink(self_path, *a, **k)
+
+            with patch.object(Path, "unlink", watch_unlink):
+                roster.publish_pair(d, "results", j_text2, m_text2, gen2)
+                roster.link_report_pair(root, "own-results", "scoring/results/claude-sonnet-5-5/.own-results.current")
+            self.assertNotIn(".results.current", unlinked)
+            self.assertNotIn(".own-results.current", unlinked)
+
+
 class PairedTest(unittest.TestCase):
     @staticmethod
     def by_pr():
@@ -4318,6 +4786,18 @@ class PairedTest(unittest.TestCase):
         # as far from zero as the four observed.
         self.assertEqual(by_pull_request({("a", "1"), ("a", "2"), ("a", "3"), ("b", "1")}, set()), (2, 0, 0.5))
         self.assertEqual(by_pull_request(found, found), (0, 0, 1.0))
+
+    def test_sign_flip_permutation_test_accepts_single_pass_iterators(self):
+        # Finding 7 (c17): passing a generator/iterator to sign_flip_permutation_test must not
+        # exhaust it while computing weights and collapse sum(nets) to 0 (p=1.0).
+        perm_test = self.by_pr().sign_flip_permutation_test
+        for sample in ([2, 3, 1, 1, 1], [0, 3, 0, 2, 0, 1], [4, -1, 3, 2], [-2, -3, -1, -1, -1], [], [0, 0]):
+            expected = perm_test(sample)
+            self.assertEqual(perm_test(x for x in sample), expected, sample)
+            self.assertEqual(perm_test(iter(sample)), expected, sample)
+        self.assertEqual(perm_test(x for x in [2, 3, 1, 1, 1]), 0.0625)
+        self.assertEqual(perm_test(x for x in [1, 1, 1]), 0.25)
+        self.assertEqual(perm_test(-x for x in [2, 3, 1, 1, 1]), 0.0625)
 
 
 class Analysis(unittest.TestCase):
@@ -7018,6 +7498,48 @@ class Preparation(unittest.TestCase):
 
 
 class Runner(unittest.TestCase):
+    @staticmethod
+    @contextlib.contextmanager
+    def patch_runner_procs(handler):
+        """Intercept `run.procgroup.start` while keeping `run._run_cancellable`'s `_STOP_LOCK` + `stop` check live."""
+        real_start = run.procgroup.start
+        real_stop = run.procgroup.stop
+        real_forget = run.procgroup.forget
+
+        def real_run(cmd, timeout=None, grace=10.0, **kwargs):
+            child = real_start(cmd, **kwargs)
+            try:
+                return child.wait(timeout)
+            finally:
+                try:
+                    real_stop(child, grace)
+                finally:
+                    real_forget(child)
+
+        class _FakeChild:
+            def __init__(self, cmd, kwargs):
+                self._cmd = cmd
+                self._kwargs = kwargs
+
+            def wait(self, timeout=None):
+                return handler(self._cmd, timeout=timeout, **self._kwargs)
+
+        def fake_start(cmd, **kwargs):
+            return _FakeChild(cmd, kwargs)
+
+        def fake_stop(child, grace=10.0):
+            if not isinstance(child, _FakeChild):
+                return real_stop(child, grace)
+
+        def fake_forget(child):
+            if not isinstance(child, _FakeChild):
+                return real_forget(child)
+
+        with patch.object(run.procgroup, "start", side_effect=fake_start), \
+                patch.object(run.procgroup, "stop", side_effect=fake_stop), \
+                patch.object(run.procgroup, "forget", side_effect=fake_forget):
+            yield real_run
+
     def tearDown(self):
         # The runner keeps its roster, its reviewer, tier and limit, and its stop flag in module globals.
         run.cases.clear()
@@ -7309,7 +7831,7 @@ class Runner(unittest.TestCase):
             with patch.object(run, "root", Path(tmp)), patch.object(run, "reviewer", sonnet), \
                     patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
                     patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
-                    patch.object(run.procgroup, "run", side_effect=start):
+                    self.patch_runner_procs(start):
                 run.review(0)
             self.assertTrue(all(cmd[1:5] == ["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"] for cmd in git_cmds))
             self.assertEqual([cmd[7] for cmd in git_cmds], ["init", "merge-base", "worktree", "diff"])
@@ -7368,7 +7890,7 @@ class Runner(unittest.TestCase):
             with patch.object(run, "root", folder), patch.object(run, "signed_in") as login, patch.object(run, "fetch"), \
                     patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)), \
                     patch.object(run, "ThreadPoolExecutor", lambda max_workers: real_pool(max_workers=1)), \
-                    patch.object(run.procgroup, "exit_on_signals"), patch.object(run.procgroup, "run", side_effect=start), \
+                    patch.object(run.procgroup, "exit_on_signals"), self.patch_runner_procs(start), \
                     patch.object(sys, "argv", ["run.py"]), contextlib.redirect_stdout(io.StringIO()) as out:
                 login.return_value = "Claude Code login (claude.ai)"
                 yield out, login
@@ -7605,7 +8127,7 @@ class Runner(unittest.TestCase):
             run.stop.clear()
             with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
                     patch.object(run, "tier", "regular"), patch.object(run, "pin", PIN), \
-                    patch.object(run.procgroup, "run") as proc_run, patch.object(run.subprocess, "run") as git_run:
+                    patch.object(run.procgroup, "start") as proc_run, patch.object(run.subprocess, "run") as git_run:
                 run.review(0)
             proc_run.assert_not_called()
             git_run.assert_not_called()
@@ -7616,7 +8138,7 @@ class Runner(unittest.TestCase):
             run.stop.clear()
             with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
                     patch.object(run, "tier", "regular"), patch.object(run, "pin", PIN), \
-                    patch.object(run.procgroup, "run") as proc_run, self.assertRaises(RuntimeError) as err:
+                    patch.object(run.procgroup, "start") as proc_run, self.assertRaises(RuntimeError) as err:
                 run.review(0)
             self.assertIn(f"regular/findings/{key}.json", str(err.exception))
             self.assertIn(f"regular/attempts/{key}/{attempt_id}.json", str(err.exception))
@@ -7739,7 +8261,7 @@ class Runner(unittest.TestCase):
             run.stop.clear()
             with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
                     patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
-                    patch.object(run.procgroup, "run", side_effect=fake_procgroup_run):
+                    self.patch_runner_procs(fake_procgroup_run):
                 with self.assertRaises(subprocess.CalledProcessError) as err:
                     run.review(0)
                 self.assertIn("simulated fetch error", err.exception.stderr)
@@ -7763,7 +8285,7 @@ class Runner(unittest.TestCase):
             run.stop.clear()
             with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
                     patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
-                    patch.object(run.procgroup, "run", side_effect=fail_checkout):
+                    self.patch_runner_procs(fail_checkout):
                 with self.assertRaises(subprocess.CalledProcessError):
                     run.review(0)
                 self.assertTrue(run.stop.is_set())
@@ -7785,7 +8307,7 @@ class Runner(unittest.TestCase):
             run.stop.clear()
             with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
                     patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
-                    patch.object(run.procgroup, "run", side_effect=stop_on_fetch):
+                    self.patch_runner_procs(stop_on_fetch):
                 run.review(0)
             self.assertFalse(any("merge-base" in cmd or ("worktree" in cmd and "add" in cmd) or cmd[0] == sys.executable for cmd in seen_cmds))
             run.cases.clear()
@@ -7891,15 +8413,15 @@ class Runner(unittest.TestCase):
 
             case0 = {"nwo": "grafana/grafana", "pr_number": 10, "base": shas[1], "head": shas[3]}
             case1 = {"nwo": "grafana/grafana", "pr_number": 11, "base": shas[3], "head": shas[5]}
-            real_procgroup_run = run.procgroup.run
             observed = []
             fetches = []
+            real_run_box = [None]
 
             def intercept(cmd, **kwargs):
                 if cmd[0] == "git":
                     if "fetch" in cmd:
                         fetches.append(cmd)
-                    return real_procgroup_run(cmd, **kwargs)
+                    return real_run_box[0](cmd, **kwargs)
                 # review.py invocation: inspect the disposable worktree while it is live.
                 idx = int(cmd[2])
                 wt = Path(cmd[4])
@@ -7920,8 +8442,9 @@ class Runner(unittest.TestCase):
                 with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
                         patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
                         patch.object(run, "repo_url", return_value=f"file://{origin}"), \
-                        patch.object(run.procgroup, "run", side_effect=intercept), \
+                        self.patch_runner_procs(intercept) as real_procgroup_run, \
                         contextlib.redirect_stdout(io.StringIO()):
+                    real_run_box[0] = real_procgroup_run
                     run.review(0)
                     # Simulate a stale worktree entry left by a SIGKILL'd worker before case 1 runs.
                     orphan = folder / ".git-cache" / f"{run.repo_cache_slug('grafana/grafana')}.git" / "worktrees" / "stale-worker"
@@ -7982,10 +8505,10 @@ class Runner(unittest.TestCase):
             subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True, env=git_env)
 
             case0 = {"nwo": "grafana/grafana", "pr_number": 10, "base": shas[1], "head": shas[3]}
-            real_procgroup_run = run.procgroup.run
             simulate_old_git = False
             fetches_phase2 = []
             reviewed_phase2 = []
+            real_run_box = [None]
 
             def intercept(cmd, **kwargs):
                 if cmd[0] == "git":
@@ -7994,7 +8517,7 @@ class Runner(unittest.TestCase):
                             return 129
                         if "fetch" in cmd:
                             fetches_phase2.append(cmd)
-                    return real_procgroup_run(cmd, **kwargs)
+                    return real_run_box[0](cmd, **kwargs)
                 if simulate_old_git:
                     reviewed_phase2.append(review_output.checkout_holds(Path(cmd[4]), case0))
                 return 0
@@ -8002,7 +8525,12 @@ class Runner(unittest.TestCase):
             run.cases[:] = [case0]
             run.stop.clear()
             try:
-                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet),                         patch.object(run, "tier", "regular"), patch.object(run, "limit", None),                         patch.object(run, "repo_url", return_value=f"file://{origin}"),                         patch.object(run.procgroup, "run", side_effect=intercept),                         contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                        patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                        patch.object(run, "repo_url", return_value=f"file://{origin}"), \
+                        self.patch_runner_procs(intercept) as real_procgroup_run, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    real_run_box[0] = real_procgroup_run
                     # Phase 1: warm the per-repo bare cache while origin is reachable.
                     run.review(0)
                     # Phase 2: remove origin completely (network outage) and simulate Git lacking --no-lazy-fetch.
@@ -8060,7 +8588,7 @@ class Runner(unittest.TestCase):
                 with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
                         patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
                         patch.object(run, "repo_cache_lock", spy_lock), \
-                        patch.object(run.procgroup, "run", side_effect=fake_procgroup_git_fail), \
+                        self.patch_runner_procs(fake_procgroup_git_fail), \
                         patch.object(run.subprocess, "run", side_effect=spy_cleanup), \
                         self.assertRaises(subprocess.CalledProcessError):
                     run._review(0)
@@ -8091,7 +8619,7 @@ class Runner(unittest.TestCase):
             try:
                 with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
                         patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
-                        patch.object(run.procgroup, "run", side_effect=fake_procgroup_review_timeout), \
+                        self.patch_runner_procs(fake_procgroup_review_timeout), \
                         patch.object(run.subprocess, "run", side_effect=spy_cleanup2), \
                         contextlib.redirect_stdout(io.StringIO()), \
                         self.assertRaises(subprocess.TimeoutExpired):
@@ -8100,6 +8628,281 @@ class Runner(unittest.TestCase):
                 run.cases.clear()
                 run.stop.clear()
             self.assertEqual(cleanup_stop2, [True])
+
+    def test_runner_coordinates_subprocess_launch_with_stop_transition(self):
+        # Finding 1 (c17): a sibling setting stop while another worker flushes its progress message
+        # or approaches subprocess launch must prevent review.py from launching; launch and stop
+        # synchronize on _STOP_LOCK without holding _STOP_LOCK across child.wait().
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "run")
+            (folder / "regular/findings").mkdir(parents=True)
+            case0 = {"nwo": "octo/cat", "pr_number": 1, "base": "1" * 40, "head": "2" * 40}
+            sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+
+            # 1. Sibling sets stop while worker is flushing its progress line before review.py launch.
+            started_cmds = []
+            cleaned_up = []
+
+            class StoppingStdout(io.StringIO):
+                def flush(self):
+                    super().flush()
+                    if self.getvalue():
+                        run._signal_stop()
+
+            def fake_proc(cmd, **kwargs):
+                started_cmds.append(cmd)
+                if cmd[0] == "git" and "worktree" in cmd and "add" in cmd:
+                    repo_dir = Path(cmd[-2])
+                    repo_dir.mkdir(parents=True, exist_ok=True)
+                    (repo_dir / ".git").write_text("gitdir: fake\n")
+                return 0
+
+            def spy_cleanup(cmd, **kwargs):
+                cleaned_up.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            run.cases[:] = [case0]
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                        patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                        self.patch_runner_procs(fake_proc), \
+                        patch.object(run.subprocess, "run", side_effect=spy_cleanup), \
+                        contextlib.redirect_stdout(StoppingStdout()):
+                    run._review(0)
+            finally:
+                run.cases.clear()
+                run.stop.clear()
+            self.assertFalse(any(cmd[0] == sys.executable for cmd in started_cmds), started_cmds)
+            self.assertEqual(len(cleaned_up), 1)
+
+            # 2. _run_cancellable atomicity: _signal_stop blocks while procgroup.start is inside _STOP_LOCK,
+            #    then completes immediately once procgroup.start returns and child.wait() begins.
+            entered_start = threading.Event()
+            release_start = threading.Event()
+            entered_wait = threading.Event()
+            release_wait = threading.Event()
+            stop_finished = threading.Event()
+            stopped_children = []
+            forgotten_children = []
+
+            class GatedChild:
+                def wait(self, timeout=None):
+                    entered_wait.set()
+                    release_wait.wait(5.0)
+                    return 0
+
+            def gated_start(cmd, **kwargs):
+                entered_start.set()
+                release_start.wait(5.0)
+                return GatedChild()
+
+            def run_signal():
+                run._signal_stop()
+                stop_finished.set()
+
+            run.stop.clear()
+            rc_box = []
+            with patch.object(run.procgroup, "start", side_effect=gated_start), \
+                    patch.object(run.procgroup, "stop", side_effect=lambda c, *a, **k: stopped_children.append(c)), \
+                    patch.object(run.procgroup, "forget", side_effect=lambda c: forgotten_children.append(c)):
+                t_launch = threading.Thread(target=lambda: rc_box.append(run._run_cancellable(["echo"], timeout=5)))
+                t_launch.start()
+                self.assertTrue(entered_start.wait(5.0))
+                t_stop = threading.Thread(target=run_signal)
+                t_stop.start()
+                # While gated_start holds _STOP_LOCK, _signal_stop cannot finish yet.
+                self.assertFalse(stop_finished.wait(0.1))
+                self.assertFalse(run.stop.is_set())
+                # Releasing gated_start lets child.wait begin and releases _STOP_LOCK, so _signal_stop
+                # completes immediately even while child.wait is still blocked!
+                release_start.set()
+                self.assertTrue(entered_wait.wait(5.0))
+                self.assertTrue(stop_finished.wait(5.0))
+                self.assertTrue(run.stop.is_set())
+                release_wait.set()
+                t_launch.join(5.0)
+                t_stop.join(5.0)
+            self.assertEqual(rc_box, [0])
+            self.assertEqual(len(stopped_children), 1)
+            self.assertEqual(len(forgotten_children), 1)
+
+            # 3. Once stop is set, _run_cancellable returns None without calling procgroup.start.
+            with patch.object(run.procgroup, "start") as start_mock:
+                self.assertIsNone(run._run_cancellable(["echo"], timeout=5))
+            start_mock.assert_not_called()
+
+            # 4. If procgroup.stop raises during cleanup, procgroup.forget still runs.
+            run.stop.clear()
+            forgotten2 = []
+
+            class FailingWaitChild:
+                def wait(self, timeout=None):
+                    raise subprocess.TimeoutExpired(["x"], 1)
+
+            with patch.object(run.procgroup, "start", return_value=FailingWaitChild()), \
+                    patch.object(run.procgroup, "stop", side_effect=RuntimeError("stop failed")), \
+                    patch.object(run.procgroup, "forget", side_effect=lambda c: forgotten2.append(c)), \
+                    self.assertRaises(RuntimeError):
+                run._run_cancellable(["x"], timeout=1)
+            self.assertEqual(len(forgotten2), 1)
+            run.stop.clear()
+
+            # 5. git() runs through _run_cancellable (acquires _STOP_LOCK before procgroup.start, forwards
+            #    FETCH_SECONDS timeout, and skips launch cleanly if stop is set right before _run_cancellable).
+            git_lock_states = []
+            wait_timeouts = []
+
+            class SpyChild:
+                def __init__(self, cmd):
+                    self.cmd = cmd
+
+                def wait(self, timeout=None):
+                    wait_timeouts.append((self.cmd[0], timeout))
+                    return 0
+
+            def spy_start(cmd, **kwargs):
+                git_lock_states.append((cmd[0], run._STOP_LOCK.locked()))
+                return SpyChild(cmd)
+
+            run.cases[:] = [case0]
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                        patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                        patch.object(run.procgroup, "start", side_effect=spy_start), \
+                        patch.object(run.procgroup, "stop"), patch.object(run.procgroup, "forget"), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    run._review(0)
+            finally:
+                run.cases.clear()
+                run.stop.clear()
+            self.assertTrue(any(prog == "git" and locked for prog, locked in git_lock_states), git_lock_states)
+            self.assertTrue(any(prog == sys.executable and locked for prog, locked in git_lock_states), git_lock_states)
+            self.assertTrue(all(t == run.FETCH_SECONDS for prog, t in wait_timeouts if prog == "git"), wait_timeouts)
+            self.assertTrue(all(t == 2000 for prog, t in wait_timeouts if prog == sys.executable), wait_timeouts)
+
+            # 6. If stop is set right after git()'s fast check and before _run_cancellable (e.g. while opening
+            #    err_path), git does not launch and returns 0 cleanly without raising CalledProcessError.
+            orig_open = Path.open
+            git_started_after_stop = []
+
+            def open_and_stop(self_path, *a, **k):
+                if self_path.name == "git.err":
+                    run._signal_stop()
+                return orig_open(self_path, *a, **k)
+
+            run.cases[:] = [case0]
+            run.stop.clear()
+            buf_stopped = io.StringIO()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                        patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                        patch.object(Path, "open", open_and_stop), \
+                        patch.object(run.procgroup, "start", side_effect=lambda cmd, **k: git_started_after_stop.append(cmd)), \
+                        contextlib.redirect_stdout(buf_stopped):
+                    run._review(0)
+            finally:
+                run.cases.clear()
+                run.stop.clear()
+            self.assertEqual(git_started_after_stop, [])
+            # Because stop was already set before print(), no misleading progress message was printed.
+            self.assertEqual(buf_stopped.getvalue(), "")
+
+            # 7. Unreadable assay-pin.json on resume calls _signal_stop before raising RuntimeError.
+            key0 = f"{case0['nwo'].replace('/', '_')}_{case0['pr_number']}-{case0['head'][:8]}"
+            (folder / "regular/findings" / f"{key0}.json").write_text("{}")
+            (folder / "assay-pin.json").write_text("{bad json")
+            run.cases[:] = [case0]
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                        patch.object(run, "tier", "regular"), patch.object(run, "pin", None), \
+                        self.assertRaises(RuntimeError):
+                    run._review(0)
+                self.assertTrue(run.stop.is_set())
+            finally:
+                run.cases.clear()
+                run.stop.clear()
+
+            # 8. Positive non-zero exit from review.py sets stop before finally cleanup and raises RuntimeError.
+            (folder / "regular/findings" / f"{key0}.json").unlink()
+            cleanup_on_rc = []
+
+            def fail_review_rc(cmd, **kwargs):
+                if cmd[0] == "git":
+                    if "worktree" in cmd and "add" in cmd:
+                        repo_dir = Path(cmd[-2])
+                        repo_dir.mkdir(parents=True, exist_ok=True)
+                        (repo_dir / ".git").write_text("gitdir: fake\n")
+                    return 0
+                return 1
+
+            def spy_cleanup_rc(cmd, **kwargs):
+                cleanup_on_rc.append(run.stop.is_set())
+                return subprocess.CompletedProcess(cmd, 0)
+
+            run.cases[:] = [case0]
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                        patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                        self.patch_runner_procs(fail_review_rc), \
+                        patch.object(run.subprocess, "run", side_effect=spy_cleanup_rc), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaises(RuntimeError) as err_rc:
+                    run._review(0)
+                self.assertIn("case 0 failed", str(err_rc.exception))
+                self.assertTrue(run.stop.is_set())
+                self.assertEqual(cleanup_on_rc, [True])
+            finally:
+                run.cases.clear()
+                run.stop.clear()
+
+            # 9. If stop is set before _review enters, it returns immediately without acquiring repo_cache_lock.
+            fresh_folder = Path(tmp, "run-prestopped")
+            (fresh_folder / "regular/findings").mkdir(parents=True)
+            lock_calls = []
+
+            @contextlib.contextmanager
+            def spy_lock_never(cache_dir, slug):
+                lock_calls.append(slug)
+                yield
+
+            run.cases[:] = [case0]
+            run.stop.set()
+            try:
+                with patch.object(run, "root", fresh_folder), patch.object(run, "reviewer", sonnet), \
+                        patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                        patch.object(run, "repo_cache_lock", spy_lock_never):
+                    run._review(0)
+            finally:
+                run.cases.clear()
+                run.stop.clear()
+            self.assertEqual(lock_calls, [])
+
+            # 10. If stop becomes set while waiting for repo_cache_lock, _review returns inside the lock
+            #     without creating the bare cache directory.
+            wait_folder = Path(tmp, "run-lockstop")
+            (wait_folder / "regular/findings").mkdir(parents=True)
+
+            @contextlib.contextmanager
+            def lock_that_stops(cache_dir, slug):
+                run._signal_stop()
+                yield
+
+            run.cases[:] = [case0]
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", wait_folder), patch.object(run, "reviewer", sonnet), \
+                        patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                        patch.object(run, "repo_cache_lock", lock_that_stops):
+                    run._review(0)
+            finally:
+                run.cases.clear()
+                run.stop.clear()
+            self.assertFalse((wait_folder / ".git-cache").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,7 +30,9 @@ CASES, GOLDEN_COMMENTS = 50, 173
 # The benchmark's own organizations hold copies of the benchmark PRs, not the originals.
 BENCHMARK_ORGS = {"code-review-benchmark", "ai-code-review-evaluation"}
 PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)/?")
+NWO = re.compile(r"[\w.-]+/[\w.-]+")
 SHA = re.compile(r"[0-9a-f]{40}")
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # The judges the benchmark publishes results for, by the model ID its gateway takes.
 JUDGES = ("anthropic/claude-opus-4-5-20251101", "anthropic/claude-sonnet-4-5-20250929", "openai/gpt-5.2")
 GOLDEN_COMMENTS_DIR = "offline/golden_comments"
@@ -167,14 +169,52 @@ def roster_name(path):
     return f"{path.parent.name}/{path.name}" if path.name == "manifest.json" else path.name
 
 
+def _row_pr_id(row):
+    """Extract normalized `(repository, pr_number)` from a development roster row, or None if unusable."""
+    raw_repo = row.get("nwo")
+    if raw_repo is None or raw_repo == "":
+        raw_repo = row.get("repo")
+    if not isinstance(raw_repo, str):
+        return None
+    repository = raw_repo.strip().lower().removeprefix("https://github.com/").rstrip("/").removesuffix(".git")
+    if not NWO.fullmatch(repository):
+        return None
+    number = row.get("pr_number")
+    if number is None:
+        number = row.get("number")
+    if type(number) is int:
+        return (repository, number) if number >= 1 else None
+    if isinstance(number, str) and number.isascii() and number.isdigit():
+        parsed = int(number)
+        return (repository, parsed) if parsed >= 1 else None
+    return None
+
+
+def _row_head(row):
+    """Extract a normalized full hex head commit SHA (40-hex SHA-1 or 64-hex SHA-256) from a roster row, or None."""
+    head = row.get("head")
+    if isinstance(head, str) and COMMIT_SHA.fullmatch(head.lower()):
+        return head.lower()
+    return None
+
+
 def parse_roster_cases(data, path):
-    """Parse a development roster from raw bytes: a list, or an object holding one under `cases`."""
+    """Parse a development roster from raw bytes: a non-empty list, or an object holding one under
+    `cases`, where every row names a repository and PR number or a full hex head commit."""
     value = json.loads(data)
     if not isinstance(value, (list, dict)) or (isinstance(value, dict) and not isinstance(value.get("cases"), list)):
         raise SystemExit(f"{path} holds neither a list of cases nor a `cases` list")
     rows = value if isinstance(value, list) else value["cases"]
-    if not all(isinstance(row, dict) for row in rows):
-        raise SystemExit(f"{path} holds a case that is not an object")
+    if not rows:
+        raise SystemExit(f"{path} holds no cases")
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise SystemExit(f"{path} holds a case that is not an object")
+        if _row_pr_id(row) is None and _row_head(row) is None:
+            raise SystemExit(
+                f"{path} case {index} names neither a repository and PR number (`nwo`/`repo` + `pr_number`/`number`) "
+                f"nor a full hex `head` commit"
+            )
     return rows
 
 
@@ -197,12 +237,12 @@ def overlap(case, row):
     Two pull requests are not the same PR for being opened against one base commit: under another
     repository and number, only a shared head counts.
     """
-    repository = str(row.get("nwo") or row.get("repo") or "").removeprefix("https://github.com/").removesuffix(".git").lower()
-    number = row.get("pr_number", row.get("number"))
+    pr_id = _row_pr_id(row)
     named = [(case["nwo"], case["pr_number"])] + ([(case["original"]["nwo"], case["original"]["pr_number"])] if case["original"] else [])
-    if any(repository == nwo and str(number) == str(pr) for nwo, pr in named):
+    if pr_id is not None and pr_id in named:
         return "repository and PR number"
-    if row.get("head") and row["head"] == case["head"]:
+    head = _row_head(row)
+    if head is not None and head == case["head"]:
         return "commit"
     return None
 
@@ -505,8 +545,9 @@ def publish_pair(directory, stem, json_text, md_text, generation):
     """Publish a JSON + Markdown report pair atomically through a single generation symlink switch.
     Legacy regular files are first migrated in place to canonical symlinks pointing at a snapshot of
     the old pair, so an interruption between converting JSON and Markdown never mixes generations.
-    Then the new pair is staged under `.<stem>.generations/` and `.<stem>.current` is flipped in one
-    atomic `os.replace`, switching both files simultaneously."""
+    On first publication, both public symlinks are installed before `.<stem>.current` is created so
+    an interruption between them leaves neither file readable; then `.<stem>.current` is flipped in
+    one atomic `os.replace`, exposing or switching both files simultaneously."""
     directory = Path(directory)
     _migrate_legacy_pair(directory, stem)
     gens = directory / f".{stem}.generations"
@@ -518,13 +559,15 @@ def publish_pair(directory, stem, json_text, md_text, generation):
     try:
         (stage / f"{stem}.json").write_text(json_text)
         (stage / f"{stem}.md").write_text(md_text)
+        if not _is_canonical_pair(directory, stem) and current.is_symlink():
+            current.unlink()
+        _ensure_symlink(directory / f"{stem}.json", f".{stem}.current/{stem}.json")
+        _ensure_symlink(directory / f"{stem}.md", f".{stem}.current/{stem}.md")
         tmp_link = directory / f".{stem}.current.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         os.symlink(f".{stem}.generations/{stage.name}", tmp_link)
         os.replace(tmp_link, current)
         tmp_link = None
         switched = True
-        _ensure_symlink(directory / f"{stem}.json", f".{stem}.current/{stem}.json")
-        _ensure_symlink(directory / f"{stem}.md", f".{stem}.current/{stem}.md")
     except BaseException:
         if tmp_link is not None:
             tmp_link.unlink(missing_ok=True)
@@ -540,12 +583,16 @@ def link_report_pair(directory, stem, target_current):
     """Point `directory`'s `<stem>.{json,md}` symlinks through `.<stem>.current` -> `target_current`,
     so updates to `target_current` switch the linked pair atomically too. Legacy regular files are
     migrated to canonical symlinks pointing at a snapshot of the old pair before switching
-    `.<stem>.current` to `target_current`."""
+    `.<stem>.current` to `target_current`. On first link, both public symlinks are installed before
+    `.<stem>.current` is created so switching `.<stem>.current` exposes both files together."""
     directory = Path(directory)
     _migrate_legacy_pair(directory, stem)
-    _ensure_symlink(directory / f".{stem}.current", target_current)
+    current = directory / f".{stem}.current"
+    if not _is_canonical_pair(directory, stem) and current.is_symlink():
+        current.unlink()
     _ensure_symlink(directory / f"{stem}.json", f".{stem}.current/{stem}.json")
     _ensure_symlink(directory / f"{stem}.md", f".{stem}.current/{stem}.md")
+    _ensure_symlink(current, target_current)
     gens = directory / f".{stem}.generations"
     if gens.exists() and not str(target_current).startswith(f".{stem}.generations/"):
         shutil.rmtree(gens, ignore_errors=True)

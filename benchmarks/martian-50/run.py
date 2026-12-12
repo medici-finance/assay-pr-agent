@@ -19,6 +19,7 @@ from roster import check_freeze
 root = Path(__file__).resolve().parent
 cases = []
 stop = threading.Event()
+_STOP_LOCK = threading.Lock()
 # The reviewer, the tier and the prompt limit of a run, read once at startup so a resume cannot
 # change them.
 reviewer = None
@@ -39,6 +40,31 @@ FETCH_SECONDS = 900
 
 _REPO_LOCKS = {}
 _REPO_LOCKS_GUARD = threading.Lock()
+
+
+def _signal_stop():
+    """Set `stop` under `_STOP_LOCK` so no worker starts a new review or Git subprocess after it."""
+    with _STOP_LOCK:
+        stop.set()
+
+
+def _run_cancellable(command, *, timeout, **kwargs):
+    """Start `command` in its own process group atomically with `stop` under `_STOP_LOCK`, then wait.
+
+    Returns None without starting `command` if `stop` is already set when `_STOP_LOCK` is acquired.
+    `_STOP_LOCK` is released before waiting so a sibling failure can signal `stop` without blocking
+    on another worker's running subprocess."""
+    with _STOP_LOCK:
+        if stop.is_set():
+            return None
+        child = procgroup.start(command, **kwargs)
+    try:
+        return child.wait(timeout)
+    finally:
+        try:
+            procgroup.stop(child)
+        finally:
+            procgroup.forget(child)
 
 
 def repo_url(nwo):
@@ -149,7 +175,7 @@ def _review(index):
             try:
                 active_pin = json.loads((root / "assay-pin.json").read_text())
             except (OSError, json.JSONDecodeError) as error:
-                stop.set()
+                _signal_stop()
                 raise RuntimeError(f"assay-pin.json cannot be read while verifying existing candidate {key}: {error}") from None
         verify_existing_candidate(index, key, findings_path, active_pin, model)
         return
@@ -168,8 +194,10 @@ def _review(index):
             # Run Git inside procgroup (and redirect stderr to a file instead of a pipe) so
             # `procgroup.stop_all()` interrupts a slow fetch immediately without pipe deadlock.
             with err_path.open("wb") as err_file:
-                code = procgroup.run(cmd, env=env, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=err_file, timeout=FETCH_SECONDS)
+                code = _run_cancellable(cmd, env=env, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=err_file, timeout=FETCH_SECONDS)
+            if code is None:
+                return 0
             if check and code:
                 detail = err_path.read_text(errors="replace").strip()
                 raise subprocess.CalledProcessError(code, cmd, stderr=detail[:400])
@@ -196,7 +224,7 @@ def _review(index):
                     git("diff", "--numstat", f"{base}...{head}", check=False)
                 except BaseException:
                     # Set `stop` before releasing the cache lock and before `finally` worktree cleanup runs.
-                    stop.set()
+                    _signal_stop()
                     raise
             if stop.is_set():
                 return
@@ -210,15 +238,17 @@ def _review(index):
             # review to the pinned package's own. `frozen` follows, and says it is the run's own as
             # the runner read it once at startup.
             started = [str(provider), str(model), str(limit) if limit is not None else NO_LIMIT, FROZEN]
-            code = procgroup.run([sys.executable, str(root / "review.py"), str(index), tier, str(repo), *started], env=env, cwd=root,
-                                 timeout=2000)
+            code = _run_cancellable([sys.executable, str(root / "review.py"), str(index), tier, str(repo), *started],
+                                    env=env, cwd=root, timeout=2000)
+            if code is None:
+                return
             if code:
-                stop.set()
+                _signal_stop()
                 raise RuntimeError(f"case {index} failed; see its attempt under {tier}/attempts")
         except BaseException:
             # Ensure `stop` is set before `finally` cleanup (e.g. cache lock / git worktree remove)
             # so another worker cannot start a paid review while cleanup waits.
-            stop.set()
+            _signal_stop()
             raise
         finally:
             if worktree_started and (repo / ".git").exists():
@@ -242,7 +272,7 @@ def review(index):
     try:
         _review(index)
     except BaseException:
-        stop.set()
+        _signal_stop()
         raise
 
 
@@ -326,11 +356,11 @@ def main():
     except (SystemExit, KeyboardInterrupt):
         # Interrupted: stop the reviews in flight. After an ordinary case failure they finish
         # instead, so their receipts record the usage they already spent.
-        stop.set()
+        _signal_stop()
         procgroup.stop_all()
         raise
     finally:
-        stop.set()
+        _signal_stop()
         pool.shutdown(wait=True, cancel_futures=True)
 
 

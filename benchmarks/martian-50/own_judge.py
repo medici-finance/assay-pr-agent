@@ -118,7 +118,7 @@ def ask(prompt, model, timeout, system_prompt=None):
                 sys_file = Path(tmp_dir) / "system-prompt.txt"
                 sys_file.write_text(system_prompt, encoding="utf-8")
                 command.append(f"--system-prompt-file={sys_file}")
-        result = subprocess.run(command, input=prompt, env=environment(), capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(command, input=prompt, env=environment(), capture_output=True, text=True, encoding="utf-8", timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"claude exited {result.returncode}: {result.stderr[:200]}")
     try:
@@ -209,7 +209,7 @@ def judge(run, martian, model, tool, data, args, exported=None, freeze=None):
         if exported is not None and freeze.get("benchmark_sha256") != exported.get("benchmark_sha256"):
             raise ValueError("the freeze's benchmark digests do not match the export")
         step_sources = verified_pipeline_sources(martian, freeze)
-        copy_golden(martian, run, freeze=freeze)
+        golden_entries = copy_golden(martian, run, freeze=freeze)
         check_model(folder, model)
         fresh = candidate_digests(data, tool)
         # What an earlier call saved for a case whose exported comments have changed since is dropped
@@ -223,11 +223,11 @@ def judge(run, martian, model, tool, data, args, exported=None, freeze=None):
         # Written before the first call, atomically, so that an interrupted call leaves the judge its
         # judgments came from.
         publish(folder / "judge.json", json.dumps({"provider": "claude", "model": model}, indent=2) + "\n")
-        # Run both stages from a private staging directory holding an immutable snapshot of `data`
-        # and verified step sources while symlinking this judge's folder, so neither a concurrent
-        # `export.py` nor an edited checkout can alter inputs or step code.
+        # Run both stages from a private staging directory holding immutable snapshots of `data`,
+        # verified golden comments, and verified step sources while symlinking this judge's folder,
+        # so neither a concurrent `export.py` nor an edited scoring/checkout file can alter inputs or step code.
         prev_cwd = os.getcwd()
-        with staged_export(run, folder, folder.name, data, step_sources=step_sources) as stage:
+        with staged_export(run, folder, folder.name, data, step_sources=step_sources, golden_entries=golden_entries) as stage:
             os.chdir(stage)
             try:
                 dedup, judge_comments = load_pipeline_steps(stage, step_sources)

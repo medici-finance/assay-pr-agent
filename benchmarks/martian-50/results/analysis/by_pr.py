@@ -18,6 +18,7 @@ import collections
 
 def sign_flip_permutation_test(nets):
     """The two-sided exact paired sign-flip permutation test on pull requests' net gains, those of zero left out."""
+    nets = list(nets)
     weights = [abs(net) for net in nets if net]
     total, observed = sum(weights), abs(sum(nets))
     # ways[s]: the assignments under which the pull requests signed against the observed direction weigh s.

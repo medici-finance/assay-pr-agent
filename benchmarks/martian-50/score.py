@@ -16,7 +16,7 @@ from roster import (BENCHMARK_DATA, GOLDEN_COMMENTS_DIR, PULL, REPORTS as REPORT
                     check_freeze, frozen_benchmark_bytes, frozen_benchmark_directory, frozen_json, judge_names,
                     link_report_pair as link_report_pair, load_verified_module, parse_golden_categories,
                     publish as publish, publish_pair, published_evaluations_file, publishing,
-                    read_report_pair as read_report_pair, report_generation, shared_publishing,
+                    read_report_pair as read_report_pair, report_generation, shared_publishing, snapshot_directory,
                     verify_report_pair as verify_report_pair)
 
 PROFILES = ("strict", "core", "all")
@@ -215,25 +215,23 @@ def copy_golden(martian, run, freeze=None):
                  f"this again.")
     if freeze is not None:
         entries = frozen_benchmark_directory(martian, GOLDEN_COMMENTS_DIR, freeze)
-        target.mkdir(parents=True, exist_ok=True)
-        if target.resolve() != source.resolve():
-            for rel, raw in entries:
-                dest = target / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                _replace_bytes(raw, dest, staging)
-        allowed_top = {rel.parts[0] for rel, _ in entries}
-        extra = sorted(path.name for path in target.iterdir() if path.name not in allowed_top)
     else:
-        if not (target.exists() and target.resolve() == source.resolve()):
-            for here, _, names in os.walk(source):
-                (target / Path(here).relative_to(source)).mkdir(parents=True, exist_ok=True)
-                for name in sorted(names):
-                    replace(Path(here) / name, target / Path(here).relative_to(source) / name, staging)
-        extra = sorted(path.name for path in target.iterdir() if not (source / path.name).exists())
+        if not source.is_dir():
+            raise FileNotFoundError(source)
+        _, entries = snapshot_directory(source)
+    target.mkdir(parents=True, exist_ok=True)
+    if target.resolve() != source.resolve():
+        for rel, raw in entries:
+            dest = target / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _replace_bytes(raw, dest, staging)
+    allowed_top = {rel.parts[0] for rel, _ in entries}
+    extra = sorted(path.name for path in target.iterdir() if path.name not in allowed_top)
     if extra:
         sys.exit(f"the run's scoring directory holds golden comment files that the pinned benchmark does not, which would be "
                  f"judged and scored with its own: {', '.join(extra)}. Remove {target} and run this again to have it written "
                  f"from the benchmark.")
+    return entries
 
 
 _HELD_LOCKS = threading.local()
@@ -326,11 +324,12 @@ def scopes(run, freeze=None):
 
 
 @contextlib.contextmanager
-def staged_export(run, folder, name, data, step_sources=None):
-    """Stage an immutable snapshot of the verified export `data` (and verified benchmark pipeline
-    step sources when supplied) in a private temporary directory under `scoring/` while routing the
-    judge folder directly to `folder`, so a concurrent `export.py` or checkout edit cannot alter
-    inputs or step code between deduplication and judging."""
+def staged_export(run, folder, name, data, step_sources=None, golden_entries=None):
+    """Stage immutable snapshots of the verified export `data`, verified golden comments, and
+    verified benchmark pipeline step sources in a private temporary directory under `scoring/`
+    while routing the judge folder directly to `folder`, so a concurrent `export.py` or an edit
+    under `scoring/golden_comments` or the checkout cannot alter inputs or step code between
+    deduplication and judging."""
     scoring = Path(run).resolve() / "scoring"
     scoring.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scoring, prefix=f".stage-{name}-") as tmp:
@@ -344,9 +343,17 @@ def staged_export(run, folder, name, data, step_sources=None):
             (pkg / "__init__.py").write_bytes(b"")
             for filename, raw in step_sources.items():
                 (pkg / filename).write_bytes(raw)
-        golden = scoring / "golden_comments"
-        if golden.exists():
-            (stage / "golden_comments").symlink_to(golden)
+        if golden_entries is not None:
+            golden_stage = stage / "golden_comments"
+            golden_stage.mkdir()
+            for rel, raw in golden_entries:
+                dest = golden_stage / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(raw)
+        else:
+            golden = scoring / "golden_comments"
+            if golden.exists():
+                (stage / "golden_comments").symlink_to(golden)
         env_file = scoring / ".env"
         if env_file.exists():
             (stage / ".env").symlink_to(env_file)
@@ -379,7 +386,7 @@ def judge(run, martian, model, tool, data, exported=None, freeze=None):
         if exported is not None and freeze is not None and freeze.get("benchmark_sha256") != exported.get("benchmark_sha256"):
             raise ValueError("the freeze's benchmark digests do not match the export")
         step_sources = verified_pipeline_sources(martian, freeze) if freeze is not None else None
-        copy_golden(martian, run, freeze=freeze)
+        golden_entries = copy_golden(martian, run, freeze=freeze)
         check_endpoint(folder, model, base)
         fresh = candidate_digests(data, tool)
         forget_stale(folder, saved_digests(folder), fresh, tool)
@@ -390,7 +397,7 @@ def judge(run, martian, model, tool, data, exported=None, freeze=None):
         # judgments came from.
         publish(folder / "judge.json", json.dumps({"model": model, "base_url": base}, indent=2) + "\n")
         python = martian / "offline/.venv/bin/python"
-        with staged_export(run, folder, name, data, step_sources=step_sources) as stage:
+        with staged_export(run, folder, name, data, step_sources=step_sources, golden_entries=golden_entries) as stage:
             with (run / "scoring" / f"{name}.log").open("a") as log:
                 for step in STEPS:
                     subprocess.run([str(python), "-m", step, "--tool", tool], cwd=stage, env=judge_env(model),
@@ -657,18 +664,26 @@ def markdown(results):
     lines = [f"# Martian offline: {results['tool']}", "",
              f"{results['export']['reviewed']}/{results['export']['cases']} cases reviewed, {results['export']['comments']} comments. "
              f"Review states: {results['export']['review_states']}. {overlap_text}", "",
-             "| Judge | Cases | Profile | TP | FP | FN | Precision | Recall | F1 |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "| Judge | Cases | Unjudged | Judge errors | Profile | TP | FP | FN | Precision | Recall | F1 |",
+             "|---|---|---|---|---|---|---|---|---|---|---|"]
     for name, judge in results["judges"].items():
         if not judge["scored"]:
-            lines.append(f"| {name} | not scored | | | | | | | |")
+            lines.append(f"| {name} | not scored | | | | | | | | | |")
             continue
         scopes_to_show = ("all_cases", "overlap_free") if judge.get("overlap_free") is not None else ("all_cases",)
         for scope in scopes_to_show:
-            for profile, row in judge[scope]["profiles"].items():
+            scope_data = judge[scope]
+            scope_label = f"{scope_data['cases']}{' (overlap-free)' if scope == 'overlap_free' else ''}"
+            unjudged = scope_data.get("unjudged", 0)
+            judge_errors = len(scope_data.get("with_judge_errors") or ())
+            emitted = False
+            for profile, row in scope_data["profiles"].items():
                 if row:
-                    lines.append(f"| {name} | {judge[scope]['cases']}{' (overlap-free)' if scope == 'overlap_free' else ''} | {profile} "
+                    emitted = True
+                    lines.append(f"| {name} | {scope_label} | {unjudged} | {judge_errors} | {profile} "
                                  f"| {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | {row['f1']:.1%} |")
+            if not emitted:
+                lines.append(f"| {name} | {scope_label} | {unjudged} | {judge_errors} | | | | | | | |")
     compared = [name for name, judge in results["judges"].items() if judge["scored"] and judge["published_core"]]
     lines += ["", "## Published tools, core profile, as the benchmark's own calls of these judges scored them", ""]
     for name, judge in results["judges"].items():
