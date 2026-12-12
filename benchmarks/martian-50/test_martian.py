@@ -80,7 +80,35 @@ def benchmark(folder):
         "    tp, fp = sum(row.get('tp', 0) for row in rows), sum(row.get('fp', 0) for row in rows)\n"
         "    return {name: {'tp': tp, 'fp': fp, 'fn': 0, 'precision': tp / (tp + fp) if tp + fp else 0.0, 'recall': 0.0, 'f1': 0.5}\n"
         "            for name in {name for entry in evaluations.values() for name in entry}}\n")
+    commit_benchmark(folder)
     return published
+
+
+_BENCH_GIT_ENV = {
+    **{k: v for k, v in os.environ.items() if k not in roster._GIT_ENV_STRIP},
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "Test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+}
+
+
+def commit_benchmark(folder):
+    """Initialize (if needed) and commit all files in `folder`, returning its HEAD commit SHA."""
+    folder = Path(folder)
+    if not (folder / ".git").exists():
+        subprocess.run(["git", "init", "-q", str(folder)], env=_BENCH_GIT_ENV, check=True)
+    subprocess.run(["git", "-C", str(folder), "add", "-A"], env=_BENCH_GIT_ENV, check=True)
+    status = subprocess.check_output(["git", "-C", str(folder), "status", "--porcelain"], env=_BENCH_GIT_ENV)
+    has_head = subprocess.run(["git", "-C", str(folder), "rev-parse", "--verify", "HEAD"],
+                              env=_BENCH_GIT_ENV, capture_output=True).returncode == 0
+    if status or not has_head:
+        subprocess.run(["git", "-C", str(folder), "commit", "-q", "-m", "fixture"], env=_BENCH_GIT_ENV, check=True)
+    return subprocess.check_output(["git", "-C", str(folder), "rev-parse", "HEAD"], env=_BENCH_GIT_ENV).decode().strip()
 
 
 def fake_pull(nwo, number):
@@ -104,11 +132,19 @@ def held(copies, lookup=github):
 
 
 @contextlib.contextmanager
-def on_github(pull=github, lookup=github):
+def on_github(pull=github, lookup=github, martian=None):
     """The fixture's GitHub: what each record holds, as `roster.pull` reads it one by one, and what
-    each copy holds, as `roster.held` reads every copy of a case in one request."""
-    with patch.object(roster, "pull", pull), patch.object(roster, "held", lambda copies: held(copies, lookup)):
-        yield
+    each copy holds, as `roster.held` reads every copy of a case in one request. When `martian` is
+    given, commits the synthetic fixture tree and pins `roster.MARTIAN_COMMIT` to its HEAD so real
+    Git-tree verification runs against it."""
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(roster, "pull", pull))
+        stack.enter_context(patch.object(roster, "held", lambda copies: held(copies, lookup)))
+        commit = None
+        if martian is not None:
+            commit = commit_benchmark(martian)
+            stack.enter_context(patch.object(roster, "MARTIAN_COMMIT", commit))
+        yield commit
 
 
 def lock_holder(test, path):
@@ -163,7 +199,7 @@ class Roster(unittest.TestCase):
             earlier = Path(tmp, "reviewbench-run")
             earlier.mkdir()
             (earlier / "manifest.json").write_text(json.dumps([{"nwo": "elsewhere/other", "pr_number": 1}]))
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [other, earlier / "manifest.json"], "regular", ["openai/gpt-5.2"])
             cases = json.loads((run_dir / "manifest.json").read_text())
             self.assertEqual([case["index"] for case in cases], list(range(50)))
@@ -214,7 +250,7 @@ class Roster(unittest.TestCase):
             benchmark(martian)
             (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-opus-4-5"}))
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [], "mid", ["openai/gpt-5.2"], 40000)
             self.assertEqual((freeze["tier"], freeze["max_input_tokens"]), ("mid", 40000))
             self.assertEqual(freeze["reviewer"], {"provider": "claude", "model": "claude-opus-4-5"})
@@ -225,7 +261,7 @@ class Roster(unittest.TestCase):
             other.mkdir()
             (other / "assay-pin.json").write_text(json.dumps(PIN))
             (other / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-opus-4-5"}))
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(other, martian, [], "regular", ["openai/gpt-5.2"])
             self.assertEqual((freeze["tier"], freeze["max_input_tokens"]), ("regular", None))
 
@@ -236,7 +272,7 @@ class Roster(unittest.TestCase):
             benchmark(martian)
             (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
-            with on_github():
+            with on_github(martian=martian):
                 roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
             before = {path.name: path.read_bytes() for path in run_dir.iterdir()}
             def asked(*arguments):
@@ -273,7 +309,7 @@ class Roster(unittest.TestCase):
             self.assertFalse((run_dir / "freeze.json").exists())
             # A run that holds neither, as one whose freeze stopped before it was written, is frozen.
             shutil.rmtree(run_dir / "max")
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
             self.assertEqual(freeze["cases"], 50)
 
@@ -287,7 +323,7 @@ class Roster(unittest.TestCase):
                 found = github(nwo, number)
                 # The record of case 1 was pushed to after the benchmark copied it.
                 return dict(found, head=sha("a later push")) if (nwo, number) == ("octo/cat", 1) else found
-            with on_github(pull=moved), self.assertRaises(SystemExit) as stopped:
+            with on_github(pull=moved, martian=martian), self.assertRaises(SystemExit) as stopped:
                 roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
             self.assertEqual(stopped.exception.code,
                              "octo/cat#1, the benchmark's record of a case, holds " + sha("a later push")[:8] + " now, and its "
@@ -297,7 +333,7 @@ class Roster(unittest.TestCase):
             self.assertFalse((run_dir / "manifest.json").exists())
             # Two judges whose IDs differ only in a slash and an underscore share a folder: refused
             # at the freeze, before anything is read.
-            with on_github(), self.assertRaises(SystemExit) as stopped:
+            with on_github(martian=martian), self.assertRaises(SystemExit) as stopped:
                 roster.build(run_dir, martian, [], "regular", ["a/b", "a_b"])
             self.assertEqual(stopped.exception.code, "judges share a results folder, so would share saved judgments: a/b and a_b")
             self.assertEqual(roster.judge_names(["openai/gpt-5.2", "anthropic/claude-opus-4-5-20251101"]),
@@ -310,7 +346,7 @@ class Roster(unittest.TestCase):
                     found = github(nwo, number)
                     # A copy is named to GitHub in lower case, as its repository is.
                     return dict(found, head=sha("a later push")) if f"https://github.com/{nwo}/pull/{number}" == copy.lower() else found
-                with self.subTest(copy=copy), on_github(lookup=one_copy_moved), self.assertRaises(SystemExit) as stopped:
+                with self.subTest(copy=copy), on_github(lookup=one_copy_moved, martian=martian), self.assertRaises(SystemExit) as stopped:
                     roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
                 self.assertIn(f"a copy holding {sha('a later push')[:8]}: {copy}. The revisions", stopped.exception.code)
 
@@ -327,7 +363,7 @@ class Roster(unittest.TestCase):
                 (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
                 return run_dir
             def frozen(lookup):
-                with on_github(lookup=lookup):
+                with on_github(lookup=lookup, martian=martian):
                     return roster.build(prepared(), martian, [], "regular", list(roster.JUDGES))
             counted = ("named", "gone", "as_record", "another_head", "another_base")
             middle = COPIES[1][0]
@@ -368,7 +404,7 @@ class Roster(unittest.TestCase):
                 def end_gone(nwo, number, end=end):
                     return None if f"https://github.com/{nwo}/pull/{number}" == end.lower() else github(nwo, number)
                 run_dir = prepared()
-                with self.subTest(end=end), on_github(lookup=end_gone), self.assertRaises(SystemExit) as stopped:
+                with self.subTest(end=end), on_github(lookup=end_gone, martian=martian), self.assertRaises(SystemExit) as stopped:
                     roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
                 self.assertEqual(stopped.exception.code, f"octo/cat#1, the benchmark's record of a case: its copy {end}, on which its "
                                  "published reviews were made, is no longer on GitHub. The revisions those reviews describe cannot be read.")
@@ -440,7 +476,7 @@ class Roster(unittest.TestCase):
                 roster.build(run_dir, martian, [], "regular", list(roster.JUDGES), own_judges=["a/b", "a_b"])
             self.assertEqual(stopped.exception.code, "judges share a results folder, so would share saved judgments: a/b and a_b")
             self.assertFalse((run_dir / "freeze.json").exists())
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
             # Where none is named, it is the rig's own judge.
             self.assertEqual(freeze["own_judges"], ["claude-sonnet-5-5"])
@@ -451,13 +487,13 @@ class Roster(unittest.TestCase):
             benchmark(other / "martian")
             (other / "assay-pin.json").write_text(json.dumps(PIN))
             (other / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
-            with on_github(), patch.object(sys, "argv", ["roster.py", str(other), "--own-judge", "claude-opus-4-5", "--judge", "openai/gpt-5.2"]), \
+            with on_github(martian=other / "martian") as pinned_commit, patch.object(sys, "argv", ["roster.py", str(other), "--own-judge", "claude-opus-4-5", "--judge", "openai/gpt-5.2"]), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 roster.main()
             freeze = json.loads((other / "freeze.json").read_text())
             self.assertEqual((freeze["own_judges"], freeze["judges"]), (["claude-opus-4-5"], ["openai/gpt-5.2"]))
             self.assertEqual(out.getvalue().splitlines(), [
-                "50 cases, 173 golden comments, Martian 74de5aed, reviewer Claude Code claude-sonnet-5-5 on the regular tier",
+                f"50 cases, 173 golden comments, Martian {pinned_commit[:8]}, reviewer Claude Code claude-sonnet-5-5 on the regular tier",
                 "revision sources: {'benchmark-copy': 2, 'original-pr': 48}; 2 records hold what the earliest and the latest of their "
                 "published copies hold",
                 "published copies: 4 named, 4 as their record, 0 gone from GitHub, 0 on another head, 0 on another base",
@@ -540,7 +576,7 @@ class Roster(unittest.TestCase):
                 else:
                     entries.clear()
                 path.write_text(json.dumps(entries))
-                with on_github(), self.assertRaises(SystemExit):
+                with on_github(martian=martian), self.assertRaises(SystemExit):
                     roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
 
     def test_a_roster_of_another_shape_is_refused(self):
@@ -574,7 +610,7 @@ class Roster(unittest.TestCase):
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
             # While another process holds freeze.lock, build refuses immediately without writing anything.
             holder = lock_holder(self, run_dir / roster.FREEZE_LOCK)
-            with on_github(), self.assertRaises(SystemExit) as stopped:
+            with on_github(martian=martian), self.assertRaises(SystemExit) as stopped:
                 roster.build(run_dir, martian, [], "regular", roster.JUDGES)
             self.assertIn("another command is already freezing", str(stopped.exception))
             self.assertFalse((run_dir / "freeze.json").exists())
@@ -594,7 +630,7 @@ class Roster(unittest.TestCase):
                     (receipts / "early.json").write_text("{}")
                 return github(nwo, number)
 
-            with on_github(pull=pull_dropping_review), self.assertRaises(SystemExit) as stopped:
+            with on_github(pull=pull_dropping_review, martian=martian), self.assertRaises(SystemExit) as stopped:
                 roster.build(run_dir, martian, [], "regular", roster.JUDGES)
             self.assertIn("holds reviews on the regular tier and no freeze", str(stopped.exception))
             self.assertFalse((run_dir / "manifest.json").exists())
@@ -602,7 +638,7 @@ class Roster(unittest.TestCase):
 
             # Once clean and unlocked, build succeeds and freezes the directory.
             shutil.rmtree(run_dir / "regular")
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [], "regular", roster.JUDGES)
             self.assertEqual(freeze["cases"], 50)
             self.assertTrue((run_dir / "freeze.json").exists())
@@ -642,7 +678,7 @@ class Roster(unittest.TestCase):
                     (martian / "offline/golden_comments/one.json").write_text("[]")
                 return github(nwo, number)
 
-            with on_github(pull=pull_and_mutate_bench), patch.object(roster, "parse_roster_cases", side_effect=parse_and_swap):
+            with on_github(pull=pull_and_mutate_bench, martian=martian), patch.object(roster, "parse_roster_cases", side_effect=parse_and_swap):
                 freeze = roster.build(run_dir, martian, [dev_roster], "regular", roster.JUDGES)
             self.assertTrue(swapped[0])
             self.assertTrue(mutated_bench[0])
@@ -679,7 +715,7 @@ class Roster(unittest.TestCase):
                     benchmark(martian)
                     (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
                     (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
-                    with on_github(), self.assertRaises(SystemExit) as stopped:
+                    with on_github(martian=martian), self.assertRaises(SystemExit) as stopped:
                         roster.build(run_dir, martian, [], "regular", [ep], own_judges=[sub])
                     self.assertIn("endpoint and subscription judges share a results folder", str(stopped.exception.code))
             # Duplicate case-variant subscription judges are also refused before freezing.
@@ -689,7 +725,7 @@ class Roster(unittest.TestCase):
             benchmark(martian)
             (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
-            with on_github(), self.assertRaises(SystemExit) as stopped:
+            with on_github(martian=martian), self.assertRaises(SystemExit) as stopped:
                 roster.build(run_dir, martian, [], "regular", list(roster.JUDGES),
                              own_judges=["Claude-Opus-4-5", "claude-opus-4-5"])
             self.assertIn("judges share a results folder", str(stopped.exception.code))
@@ -748,7 +784,7 @@ class Roster(unittest.TestCase):
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
             url_only = Path(tmp, "url-only.json")
             url_only.write_text(json.dumps({"cases": [{"url": "https://github.com/octo/cat/pull/1"}]}))
-            with on_github(), self.assertRaises(SystemExit):
+            with on_github(martian=martian), self.assertRaises(SystemExit):
                 roster.build(run_dir, martian, [url_only], "regular", ["openai/gpt-5.2"])
             self.assertFalse((run_dir / "overlap.json").exists())
             self.assertFalse((run_dir / "freeze.json").exists())
@@ -778,6 +814,344 @@ class Roster(unittest.TestCase):
             case_sha256 = {"nwo": "other/repo", "pr_number": 99, "head": "c" * 64, "original": None}
             self.assertEqual(roster.overlap(case_sha256, valid_rows[2]), "commit")
 
+    def test_roster_verifies_martian_checkout_against_pinned_git_tree(self):
+        # Finding 1 (c18): roster.build must verify martian's Git root, HEAD == MARTIAN_COMMIT,
+        # and every frozen scored file, golden_comments tree, and published evaluations file
+        # byte-for-byte against MARTIAN_COMMIT's Git tree (--no-replace-objects) on a single read.
+        with tempfile.TemporaryDirectory() as tmp:
+            martian = Path(tmp, "martian")
+            published = benchmark(martian)
+            urls = sorted(published)
+            eval_dir = martian / "offline/results/openai_gpt-5.2"
+            eval_dir.mkdir(parents=True)
+            eval_file = eval_dir / "evaluations.json"
+            eval_bytes = json.dumps({urls[0]: {"other": {"tp": 1, "fp": 0}}}).encode()
+            eval_file.write_bytes(eval_bytes)
+            pinned = commit_benchmark(martian)
+
+            def fresh_run(name):
+                rd = Path(tmp, name)
+                rd.mkdir()
+                (rd / "assay-pin.json").write_text(json.dumps(PIN))
+                (rd / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+                return rd
+
+            pulled = []
+            def track_pull(nwo, number):
+                pulled.append((nwo, number))
+                return github(nwo, number)
+
+            # 1. Clean checkout at MARTIAN_COMMIT succeeds even when offline/.venv exists (as prepare.sh creates)
+            #    and even when ambient GIT_DIR points at an unrelated repository.
+            venv_py = martian / "offline/.venv/bin/python"
+            venv_py.parent.mkdir(parents=True)
+            venv_py.write_text("#!/bin/sh\n")
+            other_repo = Path(tmp, "other-repo")
+            other_repo.mkdir()
+            (other_repo / "README").write_text("other\n")
+            commit_benchmark(other_repo)
+            run_ok = fresh_run("run-ok")
+            with patch.object(roster, "MARTIAN_COMMIT", pinned),                     patch.object(roster, "pull", track_pull),                     patch.object(roster, "held", lambda copies: held(copies, github)),                     patch.dict(os.environ, {
+                        "GIT_DIR": str(other_repo / ".git"),
+                        "GIT_WORK_TREE": str(other_repo),
+                        "GIT_CONFIG_PARAMETERS": "bogus",
+                        "GIT_CONFIG_COUNT": "not-a-number",
+                    }):
+                freeze = roster.build(run_ok, martian, [], "regular", ["openai/gpt-5.2", "custom/unpub"])
+            self.assertEqual(freeze["martian_commit"], pinned)
+            self.assertEqual(freeze["benchmark_sha256"][roster.published_evaluations_file("openai_gpt-5.2")],
+                             hashlib.sha256(eval_bytes).hexdigest())
+            self.assertIsNone(freeze["benchmark_sha256"][roster.published_evaluations_file("custom_unpub")])
+
+            # Helper to assert refusal BEFORE any GitHub pull happens.
+            ref_count = [0]
+            def assert_refused(target_martian, expected_msg, judges=None, commit_pin=None):
+                pulled.clear()
+                ref_count[0] += 1
+                rd = fresh_run(f"run-ref-{ref_count[0]}")
+                with patch.object(roster, "MARTIAN_COMMIT", commit_pin or pinned),                         patch.object(roster, "pull", track_pull),                         patch.object(roster, "held", lambda copies: held(copies, github)),                         self.assertRaises(SystemExit) as stopped:
+                    roster.build(rd, target_martian, [], "regular", judges or ["openai/gpt-5.2", "custom/unpub"])
+                self.assertIn(expected_msg, str(stopped.exception))
+                self.assertEqual(pulled, [])
+                self.assertFalse((rd / "freeze.json").exists())
+
+            # 2. Non-Git directory is refused.
+            plain = Path(tmp, "plain-martian")
+            shutil.copytree(martian, plain, ignore=shutil.ignore_patterns(".git"))
+            assert_refused(plain, "not a valid Git checkout")
+
+            # 3. Directory nested inside an outer Git repo (not its own checkout root) is refused.
+            outer = Path(tmp, "outer-repo")
+            nested = outer / "sub/martian"
+            shutil.copytree(martian, nested, ignore=shutil.ignore_patterns(".git"))
+            commit_benchmark(outer)
+            assert_refused(nested, "not its own Git checkout root")
+
+            # 4. Git checkout at a different commit than MARTIAN_COMMIT is refused.
+            assert_refused(martian, "not the pinned commit", commit_pin="1" * 40)
+
+            # 5. Editing any scored file or published evaluations file after checkout is refused.
+            for rel in (roster.STEP_JUDGE, roster.STEP_DEDUP, roster.SCORE_PROFILES, roster.BENCHMARK_DATA,
+                        "offline/golden_comments/one.json", roster.published_evaluations_file("openai_gpt-5.2")):
+                target = martian / rel
+                orig = target.read_bytes()
+                try:
+                    target.write_bytes(orig + b"\n# edited\n")
+                    assert_refused(martian, "differs from pinned commit")
+                finally:
+                    target.write_bytes(orig)
+
+            # 6. Extra untracked file under offline/golden_comments is refused.
+            extra_golden = martian / "offline/golden_comments/extra.json"
+            try:
+                extra_golden.write_text("[]")
+                assert_refused(martian, "differs from pinned commit")
+            finally:
+                extra_golden.unlink(missing_ok=True)
+
+            # 7. Missing pinned file (both under golden_comments and a single SCORED_FILE) is refused.
+            for rel in ("offline/golden_comments/two.json", roster.SCORE_PROFILES,
+                        roster.published_evaluations_file("openai_gpt-5.2")):
+                target = martian / rel
+                orig = target.read_bytes()
+                try:
+                    target.unlink()
+                    assert_refused(martian, "differs from pinned commit" if "golden_comments" in rel else "missing")
+                finally:
+                    target.write_bytes(orig)
+
+            # 8. Unexpected untracked evaluations file for an unpublished custom judge is refused.
+            unpub_file = martian / roster.published_evaluations_file("custom_unpub")
+            try:
+                unpub_file.parent.mkdir(parents=True, exist_ok=True)
+                unpub_file.write_text("{}")
+                assert_refused(martian, "unexpected file")
+            finally:
+                shutil.rmtree(unpub_file.parent, ignore_errors=True)
+
+            # 9. Symlinked file in golden_comments, symlinked scored file, or symlinked parent dir is refused.
+            sym_g = martian / "offline/golden_comments/link.json"
+            try:
+                sym_g.symlink_to(martian / "offline/golden_comments/one.json")
+                assert_refused(martian, "symlink")
+            finally:
+                sym_g.unlink(missing_ok=True)
+            step_path = martian / roster.STEP_JUDGE
+            orig_step = step_path.read_bytes()
+            ext = Path(tmp, "ext_step.py")
+            ext.write_bytes(orig_step)
+            try:
+                step_path.unlink()
+                step_path.symlink_to(ext)
+                assert_refused(martian, "symlink")
+            finally:
+                step_path.unlink(missing_ok=True)
+                step_path.write_bytes(orig_step)
+            analysis_dir = martian / "offline/analysis"
+            analysis_backup = Path(tmp, "analysis_backup")
+            shutil.move(str(analysis_dir), str(analysis_backup))
+            try:
+                analysis_dir.symlink_to(analysis_backup)
+                assert_refused(martian, "symlink")
+            finally:
+                analysis_dir.unlink(missing_ok=True)
+                shutil.move(str(analysis_backup), str(analysis_dir))
+
+            # 10. Git replace ref attempting to spoof MARTIAN_COMMIT's tree is ignored (--no-replace-objects).
+            tampered_repo = Path(tmp, "tampered-replace")
+            shutil.copytree(martian, tampered_repo)
+            (tampered_repo / roster.STEP_JUDGE).write_text("# tampered via replace\n")
+            subprocess.run(["git", "-C", str(tampered_repo), "add", roster.STEP_JUDGE], env=_BENCH_GIT_ENV, check=True)
+            subprocess.run(["git", "-C", str(tampered_repo), "commit", "-q", "-m", "tampered"], env=_BENCH_GIT_ENV, check=True)
+            tampered_sha = subprocess.check_output(["git", "-C", str(tampered_repo), "rev-parse", "HEAD"], env=_BENCH_GIT_ENV).decode().strip()
+            subprocess.run(["git", "-C", str(tampered_repo), "checkout", "-q", "--detach", pinned], env=_BENCH_GIT_ENV, check=True)
+            subprocess.run(["git", "-C", str(tampered_repo), "replace", pinned, tampered_sha], env=_BENCH_GIT_ENV, check=True)
+            (tampered_repo / roster.STEP_JUDGE).write_text("# tampered via replace\n")
+            assert_refused(tampered_repo, "differs from pinned commit")
+
+            # 11. Pinned tree containing a symlink entry (mode 120000) is refused.
+            sym_repo = Path(tmp, "sym-tree-repo")
+            shutil.copytree(martian, sym_repo, ignore=shutil.ignore_patterns(".git"))
+            (sym_repo / roster.STEP_JUDGE).unlink()
+            (sym_repo / roster.STEP_JUDGE).symlink_to("step2_5_dedup_candidates.py")
+            sym_commit = commit_benchmark(sym_repo)
+            assert_refused(sym_repo, "unsupported benchmark tree entry", commit_pin=sym_commit)
+
+            # 9b. Symlink replacing offline/golden_comments directory itself is refused.
+            gdir = martian / "offline/golden_comments"
+            gdir_backup = Path(tmp, "golden_backup")
+            shutil.move(str(gdir), str(gdir_backup))
+            try:
+                gdir.symlink_to(gdir_backup)
+                assert_refused(martian, "symlink")
+            finally:
+                gdir.unlink(missing_ok=True)
+                shutil.move(str(gdir_backup), str(gdir))
+
+            # 9c. Symlinked parent dir for an absent custom-judge eval path is refused.
+            custom_dir = martian / "offline/results/custom_unpub"
+            empty_ext = Path(tmp, "empty_ext")
+            empty_ext.mkdir()
+            try:
+                custom_dir.symlink_to(empty_ext)
+                assert_refused(martian, "symlink", judges=["custom/unpub"])
+            finally:
+                custom_dir.unlink(missing_ok=True)
+
+            # 12. Pinned commit missing a required SCORED_FILE (even with untracked copy on disk) is refused.
+            missing_repo = Path(tmp, "missing-scored-repo")
+            shutil.copytree(martian, missing_repo, ignore=shutil.ignore_patterns(".git"))
+            saved_sp = (missing_repo / roster.SCORE_PROFILES).read_bytes()
+            (missing_repo / roster.SCORE_PROFILES).unlink()
+            missing_commit = commit_benchmark(missing_repo)
+            (missing_repo / roster.SCORE_PROFILES).write_bytes(saved_sp)
+            assert_refused(missing_repo, f"is missing {roster.SCORE_PROFILES}", commit_pin=missing_commit)
+
+            # 13. Pinned commit with no files under offline/golden_comments is refused.
+            no_gold_repo = Path(tmp, "no-gold-repo")
+            shutil.copytree(martian, no_gold_repo, ignore=shutil.ignore_patterns(".git"))
+            shutil.rmtree(no_gold_repo / roster.GOLDEN_COMMENTS_DIR)
+            no_gold_commit = commit_benchmark(no_gold_repo)
+            assert_refused(no_gold_repo, f"holds no files under {roster.GOLDEN_COMMENTS_DIR}", commit_pin=no_gold_commit)
+
+            # 14. Regular file replacing golden_comments dir or directory replacing a scored/eval file is refused.
+            for rel, is_dir_case in ((roster.SCORE_PROFILES, True), (roster.published_evaluations_file("openai_gpt-5.2"), True)):
+                target = martian / rel
+                orig = target.read_bytes()
+                try:
+                    target.unlink()
+                    target.mkdir()
+                    assert_refused(martian, "not a regular file")
+                finally:
+                    shutil.rmtree(target, ignore_errors=True)
+                    target.write_bytes(orig)
+            shutil.move(str(gdir), str(gdir_backup))
+            try:
+                gdir.write_text("not a dir")
+                assert_refused(martian, "not a directory")
+            finally:
+                gdir.unlink(missing_ok=True)
+                shutil.move(str(gdir_backup), str(gdir))
+
+            # 15. Broken symlink at absent eval path is refused as a symlink (not merely missing/unexpected).
+            broken_eval = martian / roster.published_evaluations_file("custom_unpub")
+            broken_eval.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                broken_eval.symlink_to(Path(tmp, "does-not-exist-target"))
+                assert_refused(martian, "uses a symlink", judges=["custom/unpub"])
+            finally:
+                shutil.rmtree(broken_eval.parent, ignore_errors=True)
+
+            # 16. Non-regular file (FIFO) inside offline/golden_comments is refused.
+            fifo_path = martian / "offline/golden_comments/pipe"
+            try:
+                os.mkfifo(fifo_path)
+                assert_refused(martian, "non-regular file")
+            finally:
+                fifo_path.unlink(missing_ok=True)
+
+            # 17. Pinned repo with a subdirectory + non-JSON file under offline/golden_comments succeeds
+            #     and ignores nested/non-JSON entries when loading golden cases while still hashing them.
+            sub_repo = Path(tmp, "sub-golden-repo")
+            shutil.copytree(martian, sub_repo, ignore=shutil.ignore_patterns(".git"))
+            (sub_repo / "offline/golden_comments/README.md").write_text("# notes (not JSON)\n")
+            nested_dir = sub_repo / "offline/golden_comments/sub"
+            nested_dir.mkdir()
+            (nested_dir / "nested.json").write_text("not valid json for top-level loader\n")
+            sub_commit = commit_benchmark(sub_repo)
+            run_sub = fresh_run("run-sub-golden")
+            with patch.object(roster, "MARTIAN_COMMIT", sub_commit),                     patch.object(roster, "pull", track_pull),                     patch.object(roster, "held", lambda copies: held(copies, github)):
+                sub_freeze = roster.build(run_sub, sub_repo, [], "regular", ["openai/gpt-5.2"])
+            self.assertEqual(sub_freeze["cases"], 50)
+            self.assertEqual(sub_freeze["benchmark_sha256"][roster.GOLDEN_COMMENTS_DIR],
+                             roster.digest(sub_repo / roster.GOLDEN_COMMENTS_DIR))
+
+            # 18. _martian_git converts OSError to SystemExit, and verify_martian_tree rejects malformed ls-tree rows.
+            with patch.object(roster.subprocess, "run", side_effect=OSError("git not executable")),                     self.assertRaises(SystemExit) as git_err:
+                roster._martian_git(martian, "rev-parse", "HEAD")
+            self.assertIn("could not inspect the Martian benchmark Git checkout", str(git_err.exception))
+
+            for bad_tree, msg in (
+                (b"malformed-no-tab\0", "unexpected Git tree entry"),
+                (b"100644 blob\toffline/analysis/score_profiles.py\0", "unexpected Git tree metadata"),
+                (b"100644 tree " + b"0" * 40 + b"\toffline/analysis/score_profiles.py\0", "unsupported benchmark tree entry"),
+            ):
+                def fake_git(m, *args, _bad=bad_tree):
+                    if args[0] == "rev-parse" and "--show-toplevel" in args:
+                        return os.fsencode(martian.resolve()) + b"\n"
+                    if args[0] == "rev-parse":
+                        return pinned.encode() + b"\n"
+                    return _bad
+                with patch.object(roster, "MARTIAN_COMMIT", pinned),                         patch.object(roster, "_martian_git", fake_git),                         self.assertRaises(SystemExit) as tree_err:
+                    roster.verify_martian_tree(martian, ["openai_gpt-5.2"])
+                self.assertIn(msg, str(tree_err.exception))
+
+    def test_roster_gh_and_golden_decoding_uses_utf8_under_ascii_locale(self):
+        # Finding 4 (c18): roster.pull(), roster.held(), roster.golden_cases(), roster.publish(),
+        # and roster.publish_pair() must explicitly use UTF-8 under LC_ALL=C -X utf8=0.
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp, "bin")
+            bin_dir.mkdir()
+            stub_gh = bin_dir / "gh"
+            stub_gh.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  *graphql*)\n"
+                "    cat <<'EOF'\n"
+                "{\"data\": {\"c0\": {\"pullRequest\": {\"baseRefOid\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"headRefOid\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}}, \"errors\": [{\"path\": [\"c1\"], \"type\": \"NOT_FOUND\", \"message\": \"café—gone\"}]}\n"
+                "EOF\n"
+                "    ;;\n"
+                "  *)\n"
+                "    cat <<'EOF'\n"
+                "{\"base\": {\"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"head\": {\"sha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"title\": \"Fix café — 日本語\", \"body\": \"Body with 🚀 and naïve\"}\n"
+                "EOF\n"
+                "    ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            stub_gh.chmod(0o755)
+            fake_martian = Path(tmp, "martian")
+            gc_dir = fake_martian / "offline/golden_comments"
+            gc_dir.mkdir(parents=True)
+            (gc_dir / "utf8.json").write_bytes(json.dumps([{
+                "url": "https://github.com/octo/cat/pull/1",
+                "pr_title": "Café — 日本語",
+                "comments": [{"comment": "naïve 🚀", "category": "bug"}],
+            }], ensure_ascii=False).encode("utf-8"))
+            out_dir = Path(tmp, "out")
+            out_dir.mkdir()
+            rig_dir = Path(__file__).resolve().parent
+            rb_dir = rig_dir.parent / "reviewbench-219"
+            script = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path[:0] = [{str(rig_dir)!r}, {str(rb_dir)!r}]\n"
+                "import roster\n"
+                "pr = roster.pull('octo/cat', 1)\n"
+                "assert pr['title'] == 'Fix caf\u00e9 \u2014 \u65e5\u672c\u8a9e', pr\n"
+                "assert pr['body'] == 'Body with \U0001f680 and na\u00efve', pr\n"
+                "h = roster.held([{'nwo': 'octo/cat', 'number': 1}, {'nwo': 'octo/cat', 'number': 2}])\n"
+                "assert h == [{'base': 'a'*40, 'head': 'b'*40}, None], h\n"
+                f"gc = roster.golden_cases(Path({str(fake_martian)!r}))\n"
+                "assert gc[0]['title'] == 'Caf\u00e9 \u2014 \u65e5\u672c\u8a9e', gc\n"
+                f"roster.publish(Path({str(out_dir / 'note.txt')!r}), 'Caf\u00e9 \U0001f680')\n"
+                f"roster.publish_pair(Path({str(out_dir)!r}), 'pair', '{{\"t\": \"Caf\u00e9\", \"report_generation\": \"' + '1'*64 + '\"}}', '# Caf\u00e9 \u2014 \U0001f680\\nReport generation: `' + '1'*64 + '`\\n', '1'*64)\n"
+                f"rec, md, gen = roster.read_report_pair(Path({str(out_dir / 'pair.json')!r}), Path({str(out_dir / 'pair.md')!r}))\n"
+                "assert rec['t'] == 'Caf\u00e9' and '\U0001f680' in md and gen == '1'*64, (rec, md, gen)\n"
+                f"assert roster.verify_report_pair(Path({str(out_dir / 'pair.json')!r}), Path({str(out_dir / 'pair.md')!r}), rec) == '1'*64\n"
+                f"Path({str(out_dir / 'plain.json')!r}).write_bytes(b'{{\"t\": \"Caf\\xc3\\xa9\", \"report_generation\": \"' + b'2'*64 + b'\"}}')\n"
+                f"Path({str(out_dir / 'plain.md')!r}).write_bytes(b'# Caf\\xc3\\xa9 \\xe2\\x80\\x94 \\xf0\\x9f\\x9a\\x80\\nReport generation: `' + b'2'*64 + b'`\\n')\n"
+                f"rec2, md2, gen2 = roster.read_report_pair(Path({str(out_dir / 'plain.json')!r}), Path({str(out_dir / 'plain.md')!r}))\n"
+                "assert rec2['t'] == 'Caf\u00e9' and '\U0001f680' in md2 and gen2 == '2'*64, (rec2, md2, gen2)\n"
+                "print('UTF8_OK')\n"
+            )
+            env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k not in ("LANG", "PYTHONUTF8")}
+            env.update({"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"})
+            res = subprocess.run([sys.executable, "-X", "utf8=0", "-c", script], env=env, capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+            self.assertIn("UTF8_OK", res.stdout)
+            self.assertEqual((out_dir / "note.txt").read_text(encoding="utf-8"), "Café 🚀")
+            self.assertEqual((out_dir / "pair.md").read_text(encoding="utf-8"), f"# Café — 🚀\nReport generation: `{'1'*64}`\n")
 
 def reviewed(run_dir, key, findings, agent, state="reviewed", tier="regular"):
     report = {"state": state, "findings": findings, "benchmark": {
@@ -1294,6 +1668,174 @@ class Export(unittest.TestCase):
             (self.run / "freeze.json").write_bytes(orig_freeze_bytes)
             (self.run / "manifest.json").write_bytes(orig_manifest_bytes)
 
+    def test_export_and_resume_verify_receipt_prompt_limit_provenance(self):
+        # Finding 2 (c18): export.py (and run.verify_existing_candidate on resume) must validate
+        # receipt prompt-limit provenance so a review from another prompt limit (e.g. 40k copied into
+        # a 6k run) cannot be exported or skipped under the destination run's prompt limit.
+        second = export.key_of(self.manifest[1])
+        base_freeze = json.loads((self.run / "freeze.json").read_text())
+
+        def set_freeze(tier="regular", limit=None, provider="claude"):
+            fr = dict(base_freeze, tier=tier, reviewer={"provider": provider, "model": "claude-sonnet-5-5"})
+            if limit is None:
+                fr.pop("max_input_tokens", None)
+            else:
+                fr["max_input_tokens"] = limit
+            (self.run / "freeze.json").write_text(json.dumps(fr))
+            return fr
+
+        def write_case(key, tier="regular", *, bench_limit=review_output.UNSAID, base_input=review_output.UNSAID,
+                       top_max=review_output.UNSAID, top_prompt=review_output.UNSAID, provider="Claude Code"):
+            agent = review_output.agent_name(tier, "claude-sonnet-5-5")
+            bench = {"model": "claude-sonnet-5-5", "requested_tier": tier, "assay_commit": COMMIT, "assay_tag": None}
+            if provider is not None:
+                bench["provider"] = provider
+            if bench_limit is not review_output.UNSAID:
+                bench["prompt_limit"] = bench_limit
+            report = {"state": "reviewed", "findings": [], "benchmark": bench}
+            if base_input is not review_output.UNSAID:
+                report["base_input_tokens"] = base_input
+            if top_max is not review_output.UNSAID:
+                report["max_input_tokens"] = top_max
+            if top_prompt is not review_output.UNSAID:
+                report["prompt_limit"] = top_prompt
+            review_output.record_review(
+                self.run / tier, key, report,
+                {"repo": "octo/cat", "base": "a" * 40, "head": "b" * 40, "pr_number": 4}, agent,
+            )
+
+        # 1. 40k review (benchmark.prompt_limit=40000) copied into 6k frozen run is refused.
+        fr = set_freeze(limit=6000)
+        write_case(self.key, bench_limit=6000, base_input=6000)
+        write_case(second, bench_limit=40000, base_input=40000)
+        with self.assertRaisesRegex(ValueError, "ran within prompt limit 40000, not the frozen limit 6000"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr)
+
+        # 2. 40k review (benchmark.prompt_limit=40000) copied into unfrozen default run (max_input_tokens=None) is refused.
+        fr_none = set_freeze(limit=None)
+        write_case(self.key, bench_limit=None, base_input=6000)
+        write_case(second, bench_limit=40000, base_input=40000)
+        with self.assertRaisesRegex(ValueError, "ran within prompt limit 40000, not the frozen limit None"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_none)
+
+        # 3. Unfrozen review (benchmark.prompt_limit=None) copied into 40k frozen run is refused.
+        fr_40k = set_freeze(limit=40000)
+        write_case(self.key, bench_limit=40000, base_input=40000)
+        write_case(second, bench_limit=None, base_input=6000)
+        with self.assertRaisesRegex(ValueError, "ran within prompt limit None, not the frozen limit 40000"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_40k)
+
+        # 4. Legacy 40k receipt (no benchmark.prompt_limit, base_input_tokens=40000) in 6k frozen run is refused.
+        fr_6k = set_freeze(limit=6000)
+        write_case(self.key, base_input=6000)
+        write_case(second, base_input=40000)
+        with self.assertRaisesRegex(ValueError, "configured with base prompt limit 40000, not the frozen limit 6000"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_6k)
+
+        # 5. Legacy 40k receipt mixed with legacy 6k receipt in unfrozen run (max_input_tokens=None) is refused.
+        fr_none = set_freeze(limit=None)
+        with self.assertRaisesRegex(ValueError, r"conflicting base prompt limits \[6000, 40000\]"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_none)
+
+        # 6. Partial base prompt limit recording in unfrozen run (one records 6000, other records none) is refused.
+        write_case(second)
+        with self.assertRaisesRegex(ValueError, "some reviews record base prompt limit 6000 while others record none"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_none)
+
+        # 7. Missing provenance on a frozen-limit run (neither benchmark.prompt_limit nor base_input_tokens) is refused.
+        fr_6k = set_freeze(limit=6000)
+        with self.assertRaisesRegex(ValueError, "records no prompt-limit provenance"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_6k)
+
+        # 8. Inconsistent receipt where benchmark.prompt_limit matches freeze (6000) but base_input_tokens is 40000 is refused.
+        write_case(second, bench_limit=6000, base_input=40000)
+        with self.assertRaisesRegex(ValueError, "configured with base prompt limit 40000, not the frozen limit 6000"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_6k)
+
+        # 9. Regular-tier fallback to top-level max_input_tokens / prompt_limit rejects mismatches and conflicts, accepts match.
+        write_case(self.key, top_max=6000, top_prompt=40000)
+        write_case(second, top_max=6000)
+        with self.assertRaisesRegex(ValueError, "conflicting max_input_tokens 6000 and prompt_limit 40000"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_6k)
+        write_case(self.key, top_max=6000, top_prompt=6000)
+        tool, _, _ = export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_6k)
+        self.assertEqual(tool, self.agent)
+
+        # 10. Mid-tier uses base_input_tokens (not doubled max_input_tokens=80000) and refuses missing base_input_tokens.
+        fr_mid = set_freeze(tier="mid", limit=40000)
+        write_case(self.key, tier="mid", base_input=40000, top_max=80000, top_prompt=70000)
+        write_case(second, tier="mid", top_max=40000)
+        with self.assertRaisesRegex(ValueError, "records no prompt-limit provenance"):
+            export.benchmark_data(self.run, self.published, self.golden, "mid", "claude-sonnet-5-5", freeze=fr_mid)
+        write_case(second, tier="mid", base_input=40000, top_max=80000, top_prompt=70000)
+        tool_mid, _, _ = export.benchmark_data(self.run, self.published, self.golden, "mid", "claude-sonnet-5-5", freeze=fr_mid)
+        self.assertEqual(tool_mid, "assay-mid-claude-sonnet-5-5")
+
+        # 11. Invalid types (bool, 0, negative, str) in freeze or receipt prompt-limit fields are refused.
+        for bad in (True, 0, -5, "6000"):
+            with self.subTest(bad_freeze=bad), self.assertRaisesRegex(ValueError, "invalid max_input_tokens"):
+                roster.verify_receipt_prompt_limit("k", {"benchmark": {}}, "regular", bad)
+            with self.subTest(bad_bench=bad), self.assertRaisesRegex(ValueError, "invalid benchmark.prompt_limit"):
+                roster.verify_receipt_prompt_limit("k", {"benchmark": {"prompt_limit": bad}}, "regular", 6000)
+            with self.subTest(bad_base=bad), self.assertRaisesRegex(ValueError, "invalid base_input_tokens"):
+                roster.verify_receipt_prompt_limit("k", {"benchmark": {}, "base_input_tokens": bad}, "regular", 6000)
+            with self.subTest(bad_max=bad), self.assertRaisesRegex(ValueError, "invalid max_input_tokens"):
+                roster.verify_receipt_prompt_limit("k", {"benchmark": {}, "max_input_tokens": bad}, "regular", 6000)
+
+        # 10b. Max-tier also ignores top-level max_input_tokens/prompt_limit, and regular-tier fallback checks prompt_limit alone and False/float.
+        fr_max = set_freeze(tier="max", limit=40000)
+        write_case(self.key, tier="max", top_max=40000, top_prompt=40000)
+        write_case(second, tier="max", base_input=40000)
+        with self.assertRaisesRegex(ValueError, "records no prompt-limit provenance"):
+            export.benchmark_data(self.run, self.published, self.golden, "max", "claude-sonnet-5-5", freeze=fr_max)
+        fr_6k = set_freeze(limit=6000)
+        write_case(self.key, top_prompt=40000)
+        write_case(second, top_prompt=6000)
+        with self.assertRaisesRegex(ValueError, "configured with base prompt limit 40000, not the frozen limit 6000"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_6k)
+        with self.assertRaisesRegex(ValueError, "invalid prompt_limit"):
+            roster.verify_receipt_prompt_limit("k", {"benchmark": {}, "prompt_limit": False}, "regular", 6000)
+        with self.assertRaisesRegex(ValueError, "invalid max_input_tokens"):
+            roster.verify_receipt_prompt_limit("k", {"benchmark": {}}, "regular", 6000.0)
+
+        # 12. Mismatched reviewer provider (including explicit None) is refused by export; allow-incomplete still validates present receipts.
+        fr_6k = set_freeze(limit=6000, provider="claude")
+        write_case(self.key, bench_limit=6000, base_input=6000, provider="Codex CLI")
+        write_case(second, bench_limit=6000, base_input=6000, provider="Claude Code")
+        with self.assertRaisesRegex(ValueError, "provider 'Codex CLI', not the frozen reviewer provider 'Claude Code'"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_6k)
+        # Explicit None provider is also refused.
+        write_case(self.key, bench_limit=6000, base_input=6000, provider="Claude Code")
+        raw_r = json.loads((self.run / "regular/receipts" / f"{self.key}.json").read_text())
+        raw_r["benchmark"]["provider"] = None
+        review_output.record_review(
+            self.run / "regular", self.key, raw_r,
+            {"repo": "octo/cat", "base": "a" * 40, "head": "b" * 40, "pr_number": 4}, self.agent,
+        )
+        with self.assertRaisesRegex(ValueError, "provider None, not the frozen reviewer provider 'Claude Code'"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", complete=False, freeze=fr_6k)
+
+        # 12b. Matching benchmark.prompt_limit with omitted base_input_tokens is accepted (returns None),
+        #      and legacy receipts omitting benchmark.provider still export when freeze names a provider.
+        self.assertIsNone(roster.verify_receipt_prompt_limit("k", {"benchmark": {"prompt_limit": 6000}}, "regular", 6000))
+        write_case(self.key, bench_limit=6000, base_input=6000, provider=None)
+        write_case(second, bench_limit=6000, base_input=6000, provider=None)
+        tool_legacy_prov, _, _ = export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", freeze=fr_6k)
+        self.assertEqual(tool_legacy_prov, self.agent)
+
+        # 13. Matching 6k receipts succeed on export.main(), and run.verify_existing_candidate refuses a 40k copy on 6k resume.
+        write_case(self.key, bench_limit=6000, base_input=6000, provider="Claude Code")
+        with patch.object(sys, "argv", ["export.py", str(self.run)]), contextlib.redirect_stdout(io.StringIO()):
+            export.main()
+        self.assertEqual(json.loads((self.run / "export.json").read_text())["max_input_tokens"], 6000)
+        write_case(self.key, bench_limit=40000, base_input=40000, provider="Claude Code")
+        findings_path = self.run / "regular/findings" / f"{self.key}.json"
+        run.stop.clear()
+        with patch.object(run, "root", self.run), patch.object(run, "tier", "regular"),                 self.assertRaisesRegex(RuntimeError, "ran within prompt limit 40000, not the frozen limit 6000"):
+            run.verify_existing_candidate(0, self.key, findings_path, PIN, "claude-sonnet-5-5", expected_limit=6000)
+        self.assertTrue(run.stop.is_set())
+        run.stop.clear()
+
 
 class Scoring(unittest.TestCase):
     def test_findings_go_to_the_judge_as_written(self):
@@ -1736,7 +2278,7 @@ class Scoring(unittest.TestCase):
             benchmark(martian)
             (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "codex", "model": "gpt-6.2-sol"}))
-            with on_github():
+            with on_github(martian=martian):
                 roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
             self.assertEqual(score.check_freeze(run_dir, martian)["cases"], 50)
             for path in (run_dir / "manifest.json", run_dir / "golden.json", run_dir / "overlap.json",
@@ -1783,7 +2325,7 @@ class Scoring(unittest.TestCase):
             # A development roster that names one case, so that the overlap-free subset is one.
             development = Path(tmp, "dev roster.json")
             development.write_text(json.dumps([{"nwo": "octo/cat", "pr_number": 1}]))
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [development], "regular", list(roster.JUDGES))
             data = {url: {"reviews": [{"tool": "assay-regular-claude-sonnet-5-5", "review_comments": []}]} for url in published}
             out = run_dir / "scoring/results"
@@ -1976,7 +2518,7 @@ class Scoring(unittest.TestCase):
         if overlapping is not None:
             development.append(Path(tmp, "development roster.json"))
             development[0].write_text(json.dumps([{"nwo": "octo/cat", "pr_number": overlapping}]))
-        with on_github():
+        with on_github(martian=martian):
             freeze = roster.build(run_dir, martian, development, "regular", judges or list(roster.JUDGES), own_judges=own_judges)
         tool = "assay-regular-claude-sonnet-5-5"
         data = {url: {"reviews": [{"tool": tool, "review_comments": []}]} for url in published}
@@ -2422,7 +2964,7 @@ class Scoring(unittest.TestCase):
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
             other_roster = Path(tmp, "dev-no-overlap.json")
             other_roster.write_text(json.dumps([{"nwo": "other/unrelated", "pr_number": 999}]))
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [other_roster], "regular", list(roster.JUDGES))
             urls = sorted(published)
             tool = "assay-regular-claude-sonnet-5-5"
@@ -2653,7 +3195,7 @@ class Scoring(unittest.TestCase):
             published = benchmark(martian)
             (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
             urls = sorted(published)
             model, tool = "claude-sonnet-5-5", "assay-regular-claude-sonnet-5-5"
@@ -3756,7 +4298,7 @@ class Scoring(unittest.TestCase):
             present_file = present_dir / "evaluations.json"
             orig_bytes = json.dumps({urls[0]: {"other": {"tp": 1, "fp": 0}}}).encode()
             present_file.write_bytes(orig_bytes)
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [], "regular", ["openai/gpt-5.2", "custom/no-published"])
             present_rel = roster.published_evaluations_file("openai_gpt-5.2")
             absent_rel = roster.published_evaluations_file("custom_no-published")
@@ -3973,7 +4515,7 @@ class Scoring(unittest.TestCase):
             judge_path.write_text(judge_src)
             (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
-            with on_github():
+            with on_github(martian=martian):
                 freeze = roster.build(run_dir, martian, [], "regular", list(roster.JUDGES), own_judges=["claude-sonnet-5-5"])
             tool = "assay-regular-claude-sonnet-5-5"
             data = {url: {"reviews": [{"tool": tool, "review_comments": []}]} for url in published}
@@ -8902,6 +9444,150 @@ class Runner(unittest.TestCase):
                 run.cases.clear()
                 run.stop.clear()
             self.assertFalse((wait_folder / ".git-cache").exists())
+
+    def test_verify_existing_candidate_signals_stop_under_stop_lock(self):
+        # Findings 3 & 5 (c18): verify_existing_candidate() must set `stop` via `_signal_stop()`
+        # under `_STOP_LOCK` so a sibling inside `_run_cancellable()` cannot race with it and launch
+        # a paid review after an invalid existing candidate stops the run.
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        case = {"nwo": "octo/cat", "pr_number": 7, "base": "a" * 40, "head": "b" * 40}
+        key = export.key_of(case)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.frozen(folder, sonnet)
+            (folder / "manifest.json").write_text(json.dumps([case]))
+            (folder / "assay-pin.json").write_text(json.dumps(PIN))
+            findings_dir = folder / "regular/findings"
+            findings_dir.mkdir(parents=True)
+            findings_path = findings_dir / f"{key}.json"
+            # Corrupt candidate JSON triggers the error path of verify_existing_candidate.
+            findings_path.write_text("{corrupt")
+
+            entered_verify = threading.Event()
+            worker_done = threading.Event()
+            worker_error = []
+            orig_verify_candidate = run.verify_candidate
+
+            def trace_verify(*args, **kwargs):
+                entered_verify.set()
+                return orig_verify_candidate(*args, **kwargs)
+
+            def run_invalid_resume():
+                try:
+                    run.verify_existing_candidate(0, key, findings_path, PIN, sonnet["model"], expected_limit=None)
+                except RuntimeError as err:
+                    worker_error.append(err)
+                finally:
+                    worker_done.set()
+
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "tier", "regular"),                         patch.object(run, "verify_candidate", trace_verify):
+                    # Hold _STOP_LOCK as a sibling inside _run_cancellable() would.
+                    with run._STOP_LOCK:
+                        t = threading.Thread(target=run_invalid_resume)
+                        t.start()
+                        self.assertTrue(entered_verify.wait(timeout=5))
+                        # While _STOP_LOCK is held, verify_existing_candidate MUST block before setting stop.
+                        self.assertFalse(worker_done.wait(timeout=0.15))
+                        self.assertFalse(run.stop.is_set())
+                    # Once _STOP_LOCK is released, _signal_stop() sets stop and raises RuntimeError.
+                    t.join(timeout=5)
+                self.assertTrue(worker_done.is_set())
+                self.assertTrue(run.stop.is_set())
+                self.assertEqual(len(worker_error), 1)
+                self.assertIn(f"regular/findings/{key}.json", str(worker_error[0]))
+                # Reverse direction: once verify_existing_candidate has signaled stop, _run_cancellable
+                # returns None without ever starting procgroup.start().
+                with patch.object(run.procgroup, "start") as start_mock:
+                    self.assertIsNone(run._run_cancellable(["true"], timeout=10))
+                start_mock.assert_not_called()
+            finally:
+                run.stop.clear()
+
+            # Also verify _review passes run.limit to verify_existing_candidate (rejects 40k copy on 6k resume).
+            agent = review_output.agent_name("regular", sonnet["model"])
+            report_40k = {
+                "state": "reviewed", "findings": [], "base_input_tokens": 40000,
+                "benchmark": {"assay_commit": PIN["commit"], "assay_tag": PIN["tag"],
+                              "model": sonnet["model"], "requested_tier": "regular", "prompt_limit": 40000},
+            }
+            review_output.record_review(
+                folder / "regular", key, report_40k,
+                {"repo": case["nwo"], "base": case["base"], "head": case["head"], "pr_number": 7}, agent,
+            )
+            run.cases[:] = [case]
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet),                         patch.object(run, "tier", "regular"), patch.object(run, "limit", 6000),                         patch.object(run, "pin", PIN), self.assertRaisesRegex(RuntimeError, "40000.*6000"):
+                    run.review(0)
+                self.assertTrue(run.stop.is_set())
+            finally:
+                run.cases.clear()
+                run.stop.clear()
+
+            # Verify verify_existing_candidate forwards run.tier (not hardcoded "regular"): a mid-tier
+            # receipt with only top-level max_input_tokens=40000 and no base_input_tokens must be refused.
+            mid_agent = review_output.agent_name("mid", sonnet["model"])
+            report_mid_top_only = {
+                "state": "reviewed", "findings": [], "max_input_tokens": 40000,
+                "benchmark": {"assay_commit": PIN["commit"], "assay_tag": PIN["tag"],
+                              "model": sonnet["model"], "requested_tier": "mid"},
+            }
+            review_output.record_review(
+                folder / "mid", key, report_mid_top_only,
+                {"repo": case["nwo"], "base": case["base"], "head": case["head"], "pr_number": 7}, mid_agent,
+            )
+            mid_findings = folder / "mid/findings" / f"{key}.json"
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "tier", "mid"),                         self.assertRaisesRegex(RuntimeError, "records no prompt-limit provenance"):
+                    run.verify_existing_candidate(0, key, mid_findings, PIN, sonnet["model"], expected_limit=40000)
+                self.assertTrue(run.stop.is_set())
+            finally:
+                run.cases.clear()
+                run.stop.clear()
+
+            # Verify git() error stderr decoding preserves UTF-8 under LC_ALL=C -X utf8=0.
+            bin_dir = Path(tmp, "utf8-git-bin")
+            bin_dir.mkdir()
+            stub_git = bin_dir / "git"
+            stub_git.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF' >&2\n"
+                "fatal: café 🚀\n"
+                "EOF\n"
+                "exit 128\n",
+                encoding="utf-8",
+            )
+            stub_git.chmod(0o755)
+            rig_dir = Path(__file__).resolve().parent
+            rb_dir = rig_dir.parent / "reviewbench-219"
+            script = (
+                "import subprocess, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path[:0] = [{str(rig_dir)!r}, {str(rb_dir)!r}]\n"
+                "import run\n"
+                f"run.root = Path({str(folder)!r})\n"
+                "run.reviewer = {'provider': 'claude', 'model': 'claude-sonnet-5-5'}\n"
+                "run.tier = 'regular'\n"
+                "run.env = dict(__import__('os').environ)\n"
+                f"run.cases[:] = [{case!r}]\n"
+                "try:\n"
+                "    run._review(0)\n"
+                "except subprocess.CalledProcessError as err:\n"
+                "    assert 'caf\u00e9 \U0001f680' in err.stderr, repr(err.stderr)\n"
+                "    print('GIT_UTF8_OK')\n"
+                "else:\n"
+                "    raise AssertionError('expected CalledProcessError')\n"
+            )
+            sub_env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k not in ("LANG", "PYTHONUTF8")}
+            sub_env.update({"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"})
+            # Ensure findings_path does not exist so _review enters git() path.
+            findings_path.unlink(missing_ok=True)
+            res = subprocess.run([sys.executable, "-X", "utf8=0", "-c", script], env=sub_env, capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+            self.assertIn("GIT_UTF8_OK", res.stdout)
 
 
 if __name__ == "__main__":

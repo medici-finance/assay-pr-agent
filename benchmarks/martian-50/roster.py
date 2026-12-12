@@ -108,7 +108,7 @@ def held(copies):
                       f'{{ baseRefOid headRefOid }} }}')
     # github.com by name, as `pull` asks it, wherever GH_HOST points.
     result = subprocess.run(["gh", "api", "--hostname", "github.com", "graphql", "-f", "query={" + " ".join(fields) + "}"],
-                            capture_output=True, text=True, timeout=120)
+                            capture_output=True, text=True, encoding="utf-8", timeout=120)
     try:
         answer = json.loads(result.stdout)
     except ValueError:
@@ -140,7 +140,7 @@ def golden_cases(martian):
     cases = []
     folder = martian / "offline/golden_comments"
     for path in sorted(folder.glob("*.json")):
-        for entry in json.loads(path.read_text()):
+        for entry in json.loads(path.read_bytes()):
             nwo, number, source, original = locate(entry)
             cases.append({"nwo": nwo, "pr_number": number, "revision_source": source, "original": original,
                           "golden_url": entry["url"],
@@ -153,7 +153,7 @@ def pull(nwo, number):
     # github.com by name, where each review fetches from: with GH_HOST set to an Enterprise instance,
     # `gh api` would ask it, and read a same-named repository's pull request there.
     result = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/{nwo}/pulls/{number}"], capture_output=True,
-                            text=True, timeout=60)
+                            text=True, encoding="utf-8", timeout=60)
     if result.returncode:
         raise SystemExit(f"GitHub did not return {nwo}#{number}: {result.stderr.strip()[:200]}")
     data = json.loads(result.stdout)
@@ -471,7 +471,7 @@ def publish(path, text):
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.{os.getpid()}.", suffix=".tmp", dir=path.parent)
     temp = Path(name)
     try:
-        with os.fdopen(fd, "w") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
         os.replace(temp, path)
     except BaseException:
@@ -557,8 +557,8 @@ def publish_pair(directory, stem, json_text, md_text, generation):
     tmp_link = None
     switched = False
     try:
-        (stage / f"{stem}.json").write_text(json_text)
-        (stage / f"{stem}.md").write_text(md_text)
+        (stage / f"{stem}.json").write_text(json_text, encoding="utf-8")
+        (stage / f"{stem}.md").write_text(md_text, encoding="utf-8")
         if not _is_canonical_pair(directory, stem) and current.is_symlink():
             current.unlink()
         _ensure_symlink(directory / f"{stem}.json", f".{stem}.current/{stem}.json")
@@ -617,14 +617,14 @@ def read_report_pair(json_path, md_path, *, retries=5):
             md_link = os.readlink(md_path) if md_path.is_symlink() else None
             if json_link == want_json_link and md_link == want_md_link:
                 gen_dir = (directory / f".{stem}.current").resolve(strict=True)
-                j_text = (gen_dir / json_path.name).read_text()
+                j_text = (gen_dir / json_path.name).read_text(encoding="utf-8")
                 md_file = gen_dir / md_path.name
                 md_exists = md_file.exists()
-                m_text = md_file.read_text() if md_exists else None
+                m_text = md_file.read_text(encoding="utf-8") if md_exists else None
             else:
-                j_text = json_path.read_text()
+                j_text = json_path.read_text(encoding="utf-8")
                 md_exists = md_path.exists()
-                m_text = md_path.read_text() if md_exists else None
+                m_text = md_path.read_text(encoding="utf-8") if md_exists else None
         except FileNotFoundError as error:
             last_error = error
             if attempt + 1 < retries and (json_path.exists() or json_path.is_symlink()):
@@ -662,7 +662,7 @@ def verify_report_pair(json_path, md_path, record=None, *, retries=5):
     json_gen = record.get("report_generation")
     md_gen = None
     if md_path.exists():
-        matches = REPORT_GEN_RE.findall(md_path.read_text())
+        matches = REPORT_GEN_RE.findall(md_path.read_text(encoding="utf-8"))
         if len(matches) > 1:
             raise ValueError(f"{md_path.name} records multiple report generations")
         if len(matches) == 1:
@@ -672,6 +672,202 @@ def verify_report_pair(json_path, md_path, record=None, *, retries=5):
     if not md_path.exists() or json_gen != md_gen:
         raise ValueError(f"{json_path.name} ({json_gen}) and {md_path.name} ({md_gen}) do not match one report generation")
     return json_gen
+
+
+_GIT_ENV_STRIP = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE",
+    "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+)
+
+
+def _valid_positive_int(value):
+    return type(value) is int and value >= 1
+
+
+def verify_receipt_prompt_limit(key, receipt, tier, frozen_limit):
+    """Validate a receipt's prompt-limit provenance against the run's frozen `max_input_tokens`.
+
+    Returns the receipt's effective base prompt limit (`int` or `None`) so callers exporting a run
+    frozen without an explicit limit can also reject mixed or partial base limits across receipts.
+    """
+    if frozen_limit is not None and not _valid_positive_int(frozen_limit):
+        raise ValueError(f"freeze records invalid max_input_tokens {frozen_limit!r}")
+    benchmark = receipt["benchmark"]
+    has_bench_limit = "prompt_limit" in benchmark
+    bench_limit = benchmark["prompt_limit"] if has_bench_limit else None
+    if has_bench_limit and bench_limit is not None and not _valid_positive_int(bench_limit):
+        raise ValueError(f"review for {key} records invalid benchmark.prompt_limit {bench_limit!r}")
+    if has_bench_limit and bench_limit != frozen_limit:
+        raise ValueError(
+            f"review for {key} ran within prompt limit {bench_limit!r}, not the frozen limit {frozen_limit!r}"
+        )
+    base_limit = receipt.get("base_input_tokens")
+    if base_limit is not None and not _valid_positive_int(base_limit):
+        raise ValueError(f"review for {key} records invalid base_input_tokens {base_limit!r}")
+    if base_limit is None and tier == "regular":
+        found = []
+        for field in ("max_input_tokens", "prompt_limit"):
+            value = receipt.get(field)
+            if value is not None:
+                if not _valid_positive_int(value):
+                    raise ValueError(f"review for {key} records invalid {field} {value!r}")
+                found.append((field, value))
+        if len(found) == 2 and found[0][1] != found[1][1]:
+            raise ValueError(
+                f"review for {key} records conflicting {found[0][0]} {found[0][1]} and {found[1][0]} {found[1][1]}"
+            )
+        if found:
+            base_limit = found[0][1]
+    if frozen_limit is not None:
+        if base_limit is not None and base_limit != frozen_limit:
+            raise ValueError(
+                f"review for {key} was configured with base prompt limit {base_limit}, not the frozen limit {frozen_limit}"
+            )
+        if not has_bench_limit and base_limit is None:
+            raise ValueError(
+                f"review for {key} records no prompt-limit provenance to verify against the frozen limit {frozen_limit}"
+            )
+    return base_limit
+
+
+def _git_blob_oid(raw):
+    """Git SHA-1 blob object ID for `raw` bytes."""
+    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+
+
+def _check_no_symlink_components(base_resolved, rel, *, require_exists=True):
+    """Refuse any symlink component along `rel` under `base_resolved`."""
+    cur = base_resolved
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise SystemExit(f"the benchmark checkout path {rel} uses a symlink ({cur.relative_to(base_resolved)})")
+        if not cur.exists():
+            if require_exists:
+                raise SystemExit(f"the benchmark checkout is missing {rel}")
+            return cur
+    return cur
+
+
+def _martian_git(martian, *args):
+    """Run Git against the pinned Martian checkout with replace objects disabled and raw byte output."""
+    git_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(martian), *args],
+            env=git_env, capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"could not inspect the Martian benchmark Git checkout at {martian}: {error}") from None
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()[:200]
+        raise SystemExit(f"the Martian benchmark checkout at {martian} is not a valid Git checkout of {MARTIAN_COMMIT}: {detail}")
+    return result.stdout
+
+
+def verify_martian_tree(martian, judge_folders):
+    """Verify that `martian` is a Git checkout of `MARTIAN_COMMIT` and that every frozen benchmark
+    file and directory matches the pinned Git tree byte-for-byte on a single read.
+
+    Returns `(golden_files, published_bytes, benchmark_sha256)` computed directly from those
+    verified working-tree bytes so neither pre-freeze edits nor post-check swaps can be frozen
+    under `MARTIAN_COMMIT`.
+    """
+    martian = Path(martian)
+    resolved = martian.resolve()
+    toplevel = _martian_git(martian, "rev-parse", "--show-toplevel").rstrip(b"\r\n")
+    if Path(os.fsdecode(toplevel)).resolve() != resolved:
+        raise SystemExit(f"the Martian benchmark directory {martian} is not its own Git checkout root")
+    head = _martian_git(martian, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii", errors="replace").strip()
+    if head != MARTIAN_COMMIT:
+        raise SystemExit(f"the Martian benchmark checkout at {martian} is at {head}, not the pinned commit {MARTIAN_COMMIT}")
+    eval_paths = [published_evaluations_file(j) for j in judge_folders]
+    all_names = (*SCORED_FILES, *eval_paths)
+    raw_tree = _martian_git(martian, "ls-tree", "-rz", MARTIAN_COMMIT, "--", *all_names)
+    tree_blobs = {}
+    for entry in raw_tree.split(b"\0"):
+        if not entry:
+            continue
+        if b"\t" not in entry:
+            raise SystemExit(f"unexpected Git tree entry in {martian} for {MARTIAN_COMMIT}")
+        info, rel_bytes = entry.split(b"\t", 1)
+        parts = info.split()
+        if len(parts) != 3:
+            raise SystemExit(f"unexpected Git tree metadata in {martian} for {MARTIAN_COMMIT}")
+        mode, kind, oid = parts
+        if mode not in (b"100644", b"100755") or kind != b"blob":
+            raise SystemExit(
+                f"unsupported benchmark tree entry for {rel_bytes.decode('utf-8', errors='replace')}: "
+                f"{mode.decode('ascii', errors='replace')} {kind.decode('ascii', errors='replace')}"
+            )
+        tree_blobs[rel_bytes.decode("utf-8")] = oid.decode("ascii")
+
+    # 1. Verify `offline/golden_comments` directory against the pinned Git tree in a single read.
+    golden_prefix = GOLDEN_COMMENTS_DIR + "/"
+    expected_golden = {rel: oid for rel, oid in tree_blobs.items() if rel.startswith(golden_prefix)}
+    if not expected_golden:
+        raise SystemExit(f"the pinned Martian commit {MARTIAN_COMMIT} holds no files under {GOLDEN_COMMENTS_DIR}")
+    golden_dir = _check_no_symlink_components(resolved, GOLDEN_COMMENTS_DIR, require_exists=True)
+    if not golden_dir.is_dir():
+        raise SystemExit(f"the benchmark path {GOLDEN_COMMENTS_DIR} is not a directory")
+    golden_files = []
+    actual_golden = {}
+    for item in sorted(golden_dir.rglob("*")):
+        if item.is_symlink():
+            raise SystemExit(f"the benchmark checkout under {GOLDEN_COMMENTS_DIR} contains symlink {item.relative_to(golden_dir)}")
+        if item.is_dir():
+            continue
+        if not item.is_file():
+            raise SystemExit(f"the benchmark checkout under {GOLDEN_COMMENTS_DIR} contains non-regular file {item.relative_to(golden_dir)}")
+        raw = item.read_bytes()
+        rel_posix = item.relative_to(resolved).as_posix()
+        actual_golden[rel_posix] = _git_blob_oid(raw)
+        golden_files.append((item.relative_to(golden_dir), raw))
+    if actual_golden != expected_golden:
+        raise SystemExit(f"the benchmark directory {GOLDEN_COMMENTS_DIR} differs from pinned commit {MARTIAN_COMMIT}")
+    golden_dir_sha = hashlib.sha256(
+        "\n".join(f"{rel.as_posix()} {hashlib.sha256(raw).hexdigest()}" for rel, raw in golden_files).encode()
+    ).hexdigest()
+    benchmark_sha256 = {GOLDEN_COMMENTS_DIR: golden_dir_sha}
+
+    # 2. Verify every required single file in SCORED_FILES against the pinned Git tree in a single read.
+    published_bytes = None
+    for name in SCORED_FILES:
+        if name == GOLDEN_COMMENTS_DIR:
+            continue
+        expected_oid = tree_blobs.get(name)
+        if expected_oid is None:
+            raise SystemExit(f"the pinned Martian commit {MARTIAN_COMMIT} is missing {name}")
+        path = _check_no_symlink_components(resolved, name, require_exists=True)
+        if not path.is_file():
+            raise SystemExit(f"the benchmark path {name} is not a regular file")
+        raw = path.read_bytes()
+        if _git_blob_oid(raw) != expected_oid:
+            raise SystemExit(f"the benchmark file {name} differs from pinned commit {MARTIAN_COMMIT}")
+        benchmark_sha256[name] = hashlib.sha256(raw).hexdigest()
+        if name == BENCHMARK_DATA:
+            published_bytes = raw
+
+    # 3. Verify every judge's published evaluations file (pinned if present in MARTIAN_COMMIT, absent otherwise).
+    for name in eval_paths:
+        expected_oid = tree_blobs.get(name)
+        if expected_oid is None:
+            path = _check_no_symlink_components(resolved, name, require_exists=False)
+            if path.exists() or path.is_symlink():
+                raise SystemExit(f"the benchmark checkout holds unexpected file {name} absent from pinned commit {MARTIAN_COMMIT}")
+            benchmark_sha256[name] = None
+        else:
+            path = _check_no_symlink_components(resolved, name, require_exists=True)
+            if not path.is_file():
+                raise SystemExit(f"the benchmark path {name} is not a regular file")
+            raw = path.read_bytes()
+            if _git_blob_oid(raw) != expected_oid:
+                raise SystemExit(f"the benchmark file {name} differs from pinned commit {MARTIAN_COMMIT}")
+            benchmark_sha256[name] = hashlib.sha256(raw).hexdigest()
+
+    return golden_files, published_bytes, benchmark_sha256
 
 
 def _check_unfrozen(run):
@@ -700,32 +896,27 @@ def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges
 def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges=None):
     _check_unfrozen(run)
     own_judges = list(OWN_JUDGES) if own_judges is None else list(own_judges)
-    endpoint_folders = {name.casefold(): model for name, model in zip(judge_names(judges), judges)}
+    judge_folders = judge_names(judges)
+    endpoint_folders = {name.casefold(): model for name, model in zip(judge_folders, judges)}
     cross = [(endpoint_folders[name.casefold()], model) for name, model in zip(judge_names(own_judges), own_judges)
              if name.casefold() in endpoint_folders]
     if cross:
         pairs = ", ".join(f"{ep} and {sub}" for ep, sub in cross)
         raise SystemExit(f"endpoint and subscription judges share a results folder, so one would refuse the other's "
                          f"saved judgments: {pairs}")
-    folder = martian / "offline/golden_comments"
-    golden_files = [(item, item.read_bytes()) for item in sorted(p for p in folder.rglob("*") if p.is_file())]
-    golden_dir_sha = hashlib.sha256(
-        "\n".join(f"{item.relative_to(folder)} {hashlib.sha256(raw).hexdigest()}" for item, raw in golden_files).encode()
-    ).hexdigest()
+    golden_files, published_bytes, benchmark_sha256 = verify_martian_tree(martian, judge_folders)
     cases, golden = [], 0
-    for item, raw in golden_files:
-        if item.parent != folder or item.suffix != ".json":
+    for rel, raw in golden_files:
+        if len(rel.parts) != 1 or rel.suffix != ".json":
             continue
         for entry in json.loads(raw):
             nwo, number, source, original = locate(entry)
             cases.append({"nwo": nwo, "pr_number": number, "revision_source": source, "original": original,
                           "golden_url": entry["url"],
-                          "source_file": item.name, "az_comment": entry.get("az_comment"), "title": entry.get("pr_title") or ""})
+                          "source_file": rel.name, "az_comment": entry.get("az_comment"), "title": entry.get("pr_title") or ""})
             golden += len(entry["comments"])
     if len(cases) != CASES or golden != GOLDEN_COMMENTS:
         raise SystemExit(f"expected {CASES} cases and {GOLDEN_COMMENTS} golden comments, found {len(cases)} and {golden}")
-    published_bytes = (martian / BENCHMARK_DATA).read_bytes()
-    published_sha = hashlib.sha256(published_bytes).hexdigest()
     published = json.loads(published_bytes)
     if {case["golden_url"] for case in cases} != set(published):
         raise SystemExit("the golden entries are not the benchmark data's keys")
@@ -802,7 +993,6 @@ def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, ow
     publish(run / "overlap.json", overlap_rows)
     pin = json.loads((run / "assay-pin.json").read_text())
     reviewer_cfg = load_reviewer(run)
-    snap_digests = {"offline/golden_comments": golden_dir_sha, BENCHMARK_DATA: published_sha}
     freeze = {
         "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "assay_commit": pin["commit"], "assay_tag": pin["tag"],
@@ -813,8 +1003,7 @@ def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, ow
         "golden_sha256": hashlib.sha256(golden_rows.encode()).hexdigest(),
         # The overlap-free score is taken over the cases the overlap check leaves, so it is frozen with the roster.
         "overlap_sha256": hashlib.sha256(overlap_rows.encode()).hexdigest(),
-        "benchmark_sha256": {name: snap_digests[name] if name in snap_digests else (digest(martian / name) if (martian / name).exists() else None)
-                             for name in (*SCORED_FILES, *(published_evaluations_file(j) for j in judge_names(judges)))},
+        "benchmark_sha256": benchmark_sha256,
         "cases": len(cases), "golden_comments": golden,
         "revision_sources": {source: sum(case["revision_source"] == source for case in cases)
                              for source in sorted({case["revision_source"] for case in cases})},

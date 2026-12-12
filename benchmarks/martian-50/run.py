@@ -14,7 +14,7 @@ import threading
 import procgroup
 from review_output import (FROZEN, NO_LIMIT, REVIEWERS, TIERS, Unreadable, check_run, kept_environment, load_reviewer,
                            signed_in, verify_candidate)
-from roster import check_freeze
+from roster import check_freeze, verify_receipt_prompt_limit
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -141,17 +141,18 @@ def _candidate_artifacts(tier_name, key, findings_path):
     return artifacts
 
 
-def verify_existing_candidate(index, key, findings_path, active_pin, model):
+def verify_existing_candidate(index, key, findings_path, active_pin, model, expected_limit=None):
     """Verify an existing candidate before skipping it on resume. A surviving findings file whose
-    receipt is missing, corrupted, or mismatched with the frozen pin or reviewer is never silently
-    skipped; the runner stops and reports the exact artifacts needing recovery."""
+    receipt is missing, corrupted, or mismatched with the frozen pin, reviewer, or prompt limit is
+    never silently skipped; the runner stops and reports the exact artifacts needing recovery."""
     try:
         receipt, _, _ = verify_candidate(root / tier, key, findings_path.read_bytes(), active_pin)
         if receipt["benchmark"].get("model") != model:
             raise ValueError(f"receipt records reviewer model {receipt['benchmark'].get('model')!r}, not {model!r}")
+        verify_receipt_prompt_limit(key, receipt, tier, expected_limit)
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        _signal_stop()
         artifacts = ", ".join(_candidate_artifacts(tier, key, findings_path))
-        stop.set()
         raise RuntimeError(
             f"case {index} ({key}) has an invalid existing candidate ({error}); artifacts needing recovery: "
             f"{artifacts}. Remove {tier}/findings/{key}.json to re-review this case, or restore the matching receipt."
@@ -177,7 +178,7 @@ def _review(index):
             except (OSError, json.JSONDecodeError) as error:
                 _signal_stop()
                 raise RuntimeError(f"assay-pin.json cannot be read while verifying existing candidate {key}: {error}") from None
-        verify_existing_candidate(index, key, findings_path, active_pin, model)
+        verify_existing_candidate(index, key, findings_path, active_pin, model, expected_limit=limit)
         return
     with TemporaryDirectory(prefix=f"martian-{index}-") as tmp:
         repo = Path(tmp) / "repo"
@@ -199,7 +200,7 @@ def _review(index):
             if code is None:
                 return 0
             if check and code:
-                detail = err_path.read_text(errors="replace").strip()
+                detail = err_path.read_text(encoding="utf-8", errors="replace").strip()
                 raise subprocess.CalledProcessError(code, cmd, stderr=detail[:400])
             return code
 

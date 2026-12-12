@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 import re
 import sys
-from review_output import agent_name, candidate_findings, verify_candidate
-from roster import BENCHMARK_DATA, check_freeze, frozen_json, publish, publishing
+from review_output import REVIEWERS, agent_name, candidate_findings, verify_candidate
+from roster import BENCHMARK_DATA, check_freeze, frozen_json, publish, publishing, verify_receipt_prompt_limit
 
 FIELDS = ("pr_title", "original_url", "source_repo", "golden_comments", "golden_source_file", "az_comment")
 
@@ -85,7 +85,10 @@ def benchmark_data(run, published, golden, tier, model, complete=True, freeze=No
         except (OSError, json.JSONDecodeError) as error:
             raise ValueError(f"freeze.json cannot be read: {error}") from None
     pin = verified_pin(run, freeze)
-    data, states, missing, digest_rows = {}, {}, [], []
+    frozen_limit = freeze.get("max_input_tokens")
+    reviewer_cfg = freeze.get("reviewer") if isinstance(freeze, dict) else None
+    expected_provider = REVIEWERS.get(reviewer_cfg.get("provider")) if isinstance(reviewer_cfg, dict) else None
+    data, states, missing, digest_rows, base_limits = {}, {}, [], [], []
     for case in frozen_json(run, run / "martian", "manifest.json", freeze=freeze):
         entry = published[golden[case["index"]]]
         key = key_of(case)
@@ -100,6 +103,11 @@ def benchmark_data(run, published, golden, tier, model, complete=True, freeze=No
             if receipt["benchmark"].get("model") != model:
                 raise ValueError(f"review for {key} was made by {receipt['benchmark'].get('model')!r}, "
                                  f"not the frozen reviewer {model!r}")
+            if (expected_provider is not None and "provider" in receipt["benchmark"]
+                    and receipt["benchmark"].get("provider") != expected_provider):
+                raise ValueError(f"review for {key} was made by provider {receipt['benchmark'].get('provider')!r}, "
+                                 f"not the frozen reviewer provider {expected_provider!r}")
+            base_limits.append(verify_receipt_prompt_limit(key, receipt, tier, frozen_limit))
             # The same normalized findings the receipt's candidate publishes.
             comments = [{"path": finding["file"], "line": finding["start_line"], "body": finding["message"]}
                         for finding in candidate_findings(receipt["findings"], agent)]
@@ -112,6 +120,13 @@ def benchmark_data(run, published, golden, tier, model, complete=True, freeze=No
             {"tool": tool, "repo_name": case["nwo"], "pr_url": f"https://github.com/{case['nwo']}/pull/{case['pr_number']}",
              "review_comments": comments}]}
         states[key] = {"state": state, "comments": len(comments), "revision_source": case["revision_source"]}
+    recorded_limits = {val for val in base_limits if val is not None}
+    if len(recorded_limits) > 1:
+        raise ValueError(f"reviews record conflicting base prompt limits {sorted(recorded_limits)}")
+    if recorded_limits and any(val is None for val in base_limits):
+        raise ValueError(
+            f"some reviews record base prompt limit {next(iter(recorded_limits))} while others record none"
+        )
     if missing and complete:
         raise ValueError(f"{len(missing)} cases have no published review; pass --allow-incomplete to export anyway")
     reviews = hashlib.sha256("\n".join(digest_rows).encode()).hexdigest()
