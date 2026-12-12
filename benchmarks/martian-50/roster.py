@@ -598,6 +598,91 @@ def link_report_pair(directory, stem, target_current):
         shutil.rmtree(gens, ignore_errors=True)
 
 
+def _is_canonical_export_pair(run):
+    export_path = run / "export.json"
+    data_path = run / "scoring/results/benchmark_data.json"
+    return (
+        export_path.is_symlink() and os.readlink(export_path) == ".export.current/export.json"
+        and data_path.is_symlink() and os.readlink(data_path) == "../../.export.current/benchmark_data.json"
+    )
+
+
+def _migrate_legacy_export_pair(run):
+    """Migrate an existing non-canonical export pair (`export.json` and
+    `scoring/results/benchmark_data.json`) to canonical symlinks pointing at a snapshot of the old
+    pair before switching to a new generation, so an interruption never leaves a torn export."""
+    if _is_canonical_export_pair(run):
+        return False
+    export_path = run / "export.json"
+    data_path = run / "scoring/results/benchmark_data.json"
+    export_exists = export_path.exists()
+    data_exists = data_path.exists()
+    if not (export_exists or data_exists):
+        return False
+    gens = run / ".export.generations"
+    gens.mkdir(parents=True, exist_ok=True)
+    data_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_stage = Path(tempfile.mkdtemp(prefix="legacy-", dir=gens))
+    switched = False
+    try:
+        if export_exists:
+            (legacy_stage / "export.json").write_bytes(export_path.read_bytes())
+        if data_exists:
+            (legacy_stage / "benchmark_data.json").write_bytes(data_path.read_bytes())
+        _ensure_symlink(run / ".export.current", f".export.generations/{legacy_stage.name}")
+        switched = True
+        _ensure_symlink(export_path, ".export.current/export.json")
+        _ensure_symlink(data_path, "../../.export.current/benchmark_data.json")
+    except BaseException:
+        if not switched:
+            shutil.rmtree(legacy_stage, ignore_errors=True)
+        raise
+    return True
+
+
+def publish_export_pair(run, summary_text, data_text, generation):
+    """Publish `export.json` and `scoring/results/benchmark_data.json` atomically through a single
+    `.export.current` generation symlink switch.
+
+    Legacy regular files are first migrated in place to canonical symlinks pointing at a snapshot
+    of the old pair; on first export, both public symlinks are installed before `.export.current`
+    is created so interruption leaves neither file readable rather than a partial export; then
+    `.export.current` is flipped in one atomic `os.replace`, exposing or switching both files
+    simultaneously while any earlier failure preserves the previous pair intact."""
+    run = Path(run)
+    export_path = run / "export.json"
+    data_path = run / "scoring/results/benchmark_data.json"
+    data_path.parent.mkdir(parents=True, exist_ok=True)
+    _migrate_legacy_export_pair(run)
+    gens = run / ".export.generations"
+    gens.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f"{generation[:16]}-", dir=gens))
+    current = run / ".export.current"
+    tmp_link = None
+    switched = False
+    try:
+        (stage / "benchmark_data.json").write_text(data_text, encoding="utf-8")
+        (stage / "export.json").write_text(summary_text, encoding="utf-8")
+        if not _is_canonical_export_pair(run) and current.is_symlink():
+            current.unlink()
+        _ensure_symlink(export_path, ".export.current/export.json")
+        _ensure_symlink(data_path, "../../.export.current/benchmark_data.json")
+        tmp_link = run / f".export.current.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        os.symlink(f".export.generations/{stage.name}", tmp_link)
+        os.replace(tmp_link, current)
+        tmp_link = None
+        switched = True
+    except BaseException:
+        if tmp_link is not None:
+            tmp_link.unlink(missing_ok=True)
+        if not switched:
+            shutil.rmtree(stage, ignore_errors=True)
+        raise
+    for old in gens.iterdir():
+        if old.name != stage.name:
+            shutil.rmtree(old, ignore_errors=True)
+
+
 def read_report_pair(json_path, md_path, *, retries=5):
     """Read and verify a report JSON + Markdown pair from a single generation.
 
@@ -870,16 +955,28 @@ def verify_martian_tree(martian, judge_folders):
     return golden_files, published_bytes, benchmark_sha256
 
 
+def _tier_has_reviews(run, tier):
+    tier_dir = run / tier
+    return (
+        any((tier_dir / "receipts").glob("*.json"))
+        or any((tier_dir / "findings").glob("*.json"))
+        or any((tier_dir / "attempts").glob("*/*.json"))
+    )
+
+
 def _check_unfrozen(run):
     if (run / "freeze.json").exists():
         raise SystemExit(f"{run} holds a freeze already, and its roster is not frozen again in place: a judge or a roster named now "
                          "would be fixed after the reviews made under the freeze that stands. Prepare another run directory and "
                          "freeze the roster there.")
-    reviewed = sorted({tier for tier in ("regular", "mid", "max") if any((run / tier / "receipts").glob("*.json"))})
+    reviewed = sorted({tier for tier in ("regular", "mid", "max") if _tier_has_reviews(run, tier)})
     if reviewed:
         raise SystemExit(f"{run} holds reviews on the {', '.join(reviewed)} tier and no freeze: its roster is not frozen here, "
                          "under reviews that were made under a freeze that stood. Prepare another run directory and freeze the "
                          "roster there.")
+    if (run / "reviewer-bound.json").exists():
+        raise SystemExit(f"{run} holds a reviewer tie (`reviewer-bound.json`) and no freeze: its roster is not frozen here, "
+                         "under a run already claimed by a reviewer. Prepare another run directory and freeze the roster there.")
 
 
 def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges=None):

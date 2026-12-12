@@ -47,8 +47,27 @@ INNER_PY
 # roster.py shares the ReviewBench helpers, which sit beside this rig.
 benchmark=$(python3 -c 'import sys; sys.path[:0] = sys.argv[1:3]; import roster; print(roster.MARTIAN_COMMIT)' \
     "$rig" "$rig/../reviewbench-219")
-mkdir "$target"
+# Remove the newly created target directory if any preparation step fails or is interrupted so
+# retrying with the same path succeeds cleanly (pre-existing targets fail at mkdir before cleanup
+# is armed). We run `uv sync` in the final target path rather than relocating afterwards because
+# editable `.pth` files and `.venv/bin/*` shebangs embed the absolute target directory path.
+created=
+cleanup() {
+    rc=$?
+    trap - EXIT HUP INT TERM
+    if [ -n "$created" ]; then
+        rm -rf -- "$created" || true
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -- "$target"
+created=$target
 work=$(CDPATH='' cd -- "$target" && pwd)
+created=$work
 if [ -n "$tag" ]; then
     commit=$(python3 "$rig/../assay_pin.py" "$repo" HEAD "$work/assay-pin.json" --tag "$tag")
 else
@@ -70,3 +89,4 @@ cp "$rig/roster.py" "$rig/run.py" "$rig/export.py" "$rig/score.py" "$rig/own_jud
 (cd "$work/reviewer" && uv sync --frozen --python 3.12)
 (cd "$work/martian/offline" && uv sync --frozen --python 3.12)
 python3 "$work/roster.py" "$work" "$@"
+created=

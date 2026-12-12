@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 from review_output import REVIEWERS, agent_name, candidate_findings, verify_candidate
-from roster import BENCHMARK_DATA, check_freeze, frozen_json, publish, publishing, verify_receipt_prompt_limit
+from roster import BENCHMARK_DATA, check_freeze, frozen_json, publish_export_pair, publishing, verify_receipt_prompt_limit
 
 FIELDS = ("pr_title", "original_url", "source_repo", "golden_comments", "golden_source_file", "az_comment")
 
@@ -155,7 +155,6 @@ def main():
         )
     except (ValueError, KeyError, OSError, json.JSONDecodeError) as error:
         sys.exit(f"cannot export this run: {error}")
-    out = run / "scoring/results"
     written = json.dumps(data, indent=2) + "\n"
     reviewed = [key for key, row in states.items() if row["state"] is not None]
     # The export names the tool, the tier, the prompt limit and the Assay revision of the run it was made
@@ -197,9 +196,8 @@ def main():
         if fresh_reviews != reviews:
             sys.exit("cannot export this run: the run's reviews changed while this export was being built; "
                      "nothing was written. Run export.py again.")
-        out.mkdir(parents=True, exist_ok=True)
-        publish(out / "benchmark_data.json", written)
-        publish(run / "export.json", summary_text)
+        generation = hashlib.sha256((summary_text + "\n" + written).encode("utf-8")).hexdigest()
+        publish_export_pair(run, summary_text, written, generation)
     print(f"{summary['reviewed']}/{summary['cases']} cases reviewed, {summary['comments']} comments as tool {tool}; "
           f"states {summary['review_states']}")
 

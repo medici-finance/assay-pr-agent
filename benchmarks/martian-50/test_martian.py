@@ -1143,6 +1143,7 @@ class Roster(unittest.TestCase):
                 f"Path({str(out_dir / 'plain.md')!r}).write_bytes(b'# Caf\\xc3\\xa9 \\xe2\\x80\\x94 \\xf0\\x9f\\x9a\\x80\\nReport generation: `' + b'2'*64 + b'`\\n')\n"
                 f"rec2, md2, gen2 = roster.read_report_pair(Path({str(out_dir / 'plain.json')!r}), Path({str(out_dir / 'plain.md')!r}))\n"
                 "assert rec2['t'] == 'Caf\u00e9' and '\U0001f680' in md2 and gen2 == '2'*64, (rec2, md2, gen2)\n"
+                f"roster.publish_export_pair(Path({str(out_dir)!r}), '{{\"t\": \"Caf\u00e9 \U0001f680\"}}\\n', '{{\"k\": \"Caf\u00e9 \u2014 \U0001f680\"}}\\n', '2'*64)\n"
                 "print('UTF8_OK')\n"
             )
             env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k not in ("LANG", "PYTHONUTF8")}
@@ -1152,6 +1153,70 @@ class Roster(unittest.TestCase):
             self.assertIn("UTF8_OK", res.stdout)
             self.assertEqual((out_dir / "note.txt").read_text(encoding="utf-8"), "Café 🚀")
             self.assertEqual((out_dir / "pair.md").read_text(encoding="utf-8"), f"# Café — 🚀\nReport generation: `{'1'*64}`\n")
+            self.assertEqual((out_dir / "export.json").read_text(encoding="utf-8"), '{"t": "Café 🚀"}\n')
+            self.assertEqual((out_dir / "scoring/results/benchmark_data.json").read_text(encoding="utf-8"), '{"k": "Café — 🚀"}\n')
+
+    def test_refreeze_refused_for_surviving_findings_attempts_and_reviewer_tie(self):
+        # Finding 2 (c19): losing freeze.json and convenience receipts/ must not permit a refreeze
+        # when published findings/, authoritative attempts/, or reviewer-bound.json survive.
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian = Path(tmp, "run"), Path(tmp, "martian")
+            run_dir.mkdir()
+            benchmark(martian)
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            def asked(*_a, **_kw):
+                raise AssertionError("roster.build must refuse before contacting GitHub")
+
+            # 1. Surviving published findings/ without receipts/ or freeze.json (refused before acquiring freeze.lock).
+            (run_dir / "mid/findings").mkdir(parents=True)
+            (run_dir / "mid/findings/octo_cat_1-aaaaaaaa.json").write_text("{}")
+            with patch.object(roster, "pull", asked), self.assertRaises(SystemExit) as stopped:
+                roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+            self.assertIn("holds reviews on the mid tier and no freeze", str(stopped.exception.code))
+            self.assertFalse((run_dir / "freeze.json").exists())
+            self.assertFalse((run_dir / "freeze.lock").exists())
+            shutil.rmtree(run_dir / "mid")
+
+            # 2. Surviving authoritative attempts/<key>/<attempt>.json without findings/ or receipts/.
+            (run_dir / "regular/attempts/octo_cat_1-aaaaaaaa").mkdir(parents=True)
+            (run_dir / "regular/attempts/octo_cat_1-aaaaaaaa/1.json").write_text("{}")
+            with patch.object(roster, "pull", asked), self.assertRaises(SystemExit) as stopped:
+                roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+            self.assertIn("holds reviews on the regular tier and no freeze", str(stopped.exception.code))
+            self.assertFalse((run_dir / "freeze.json").exists())
+            shutil.rmtree(run_dir / "regular")
+
+            # 3. Surviving reviewer-bound.json without any tier artifacts or freeze.json.
+            (run_dir / "reviewer-bound.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            with patch.object(roster, "pull", asked), self.assertRaises(SystemExit) as stopped:
+                roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+            self.assertIn("holds a reviewer tie (`reviewer-bound.json`) and no freeze", str(stopped.exception.code))
+            self.assertFalse((run_dir / "freeze.json").exists())
+            (run_dir / "reviewer-bound.json").unlink()
+
+            # 4. TOCTOU race: if a review writes findings/ after the pre-lock check and before freezing(run)
+            #    completes, _build_locked's second _check_unfrozen inside the lock must still refuse.
+            real_freezing = roster.freezing
+
+            @contextlib.contextmanager
+            def racing_freezing(target_run):
+                with real_freezing(target_run):
+                    (target_run / "max/findings").mkdir(parents=True, exist_ok=True)
+                    (target_run / "max/findings/race.json").write_text("{}")
+                    yield
+
+            with patch.object(roster, "freezing", racing_freezing), patch.object(roster, "pull", asked), \
+                    self.assertRaises(SystemExit) as stopped:
+                roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+            self.assertIn("holds reviews on the max tier and no freeze", str(stopped.exception.code))
+            self.assertFalse((run_dir / "freeze.json").exists())
+            shutil.rmtree(run_dir / "max")
+
+            # 5. Once all review artifacts and reviewer tie are gone, freezing succeeds.
+            with on_github(martian=martian):
+                freeze = roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+            self.assertEqual(freeze["cases"], 50)
 
 def reviewed(run_dir, key, findings, agent, state="reviewed", tier="regular"):
     report = {"state": state, "findings": findings, "benchmark": {
@@ -1835,6 +1900,199 @@ class Export(unittest.TestCase):
             run.verify_existing_candidate(0, self.key, findings_path, PIN, "claude-sonnet-5-5", expected_limit=6000)
         self.assertTrue(run.stop.is_set())
         run.stop.clear()
+
+    def test_publish_export_pair_atomic_switch_legacy_migration_and_failure_preservation(self):
+        # Finding 3 (c19): export.json and scoring/results/benchmark_data.json must switch atomically
+        # through a single .export.current generation symlink so no failure leaves a torn export pair.
+        orig_ensure = roster._ensure_symlink
+        orig_replace = roster.os.replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Fresh first publish interrupted between export.json symlink and benchmark_data.json symlink
+            #    leaves neither file readable and cleans up its staged generation.
+            d1 = Path(tmp, "fresh")
+            d1.mkdir()
+            s1, b1 = '{"version": 1}\n', '{"k": 1}\n'
+            g1 = hashlib.sha256((s1 + "\n" + b1).encode("utf-8")).hexdigest()
+
+            def fail_on_data_link(link_path, target):
+                if Path(link_path).name == "benchmark_data.json":
+                    raise KeyboardInterrupt("interrupted after export.json symlink")
+                return orig_ensure(link_path, target)
+
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_data_link), self.assertRaises(KeyboardInterrupt):
+                roster.publish_export_pair(d1, s1, b1, g1)
+            self.assertFalse((d1 / "export.json").exists())
+            self.assertFalse((d1 / "scoring/results/benchmark_data.json").exists())
+            self.assertFalse((d1 / ".export.current").is_symlink())
+            self.assertEqual(list((d1 / ".export.generations").iterdir()), [])
+
+            # Retrying installs both public symlinks before flipping .export.current atomically.
+            events = []
+
+            def trace_ensure(link_path, target):
+                events.append(("ensure", Path(link_path).name))
+                return orig_ensure(link_path, target)
+
+            def trace_replace(src, dst):
+                if Path(dst).name == ".export.current":
+                    events.append(("replace", ".export.current"))
+                return orig_replace(src, dst)
+
+            with patch.object(roster, "_ensure_symlink", side_effect=trace_ensure), \
+                    patch.object(roster.os, "replace", side_effect=trace_replace):
+                roster.publish_export_pair(d1, s1, b1, g1)
+            self.assertLess(events.index(("ensure", "benchmark_data.json")), events.index(("replace", ".export.current")))
+            self.assertTrue(roster._is_canonical_export_pair(d1))
+            self.assertEqual((d1 / "export.json").read_text(encoding="utf-8"), s1)
+            self.assertEqual((d1 / "scoring/results/benchmark_data.json").read_text(encoding="utf-8"), b1)
+            self.assertEqual(len(list((d1 / ".export.generations").iterdir())), 1)
+
+            # 2. Fresh publish with an orphaned stale .export.current symlink unlinks it before installing links.
+            d_stale = Path(tmp, "stale")
+            d_stale.mkdir()
+            old_gen = d_stale / ".export.generations/old-gen"
+            old_gen.mkdir(parents=True)
+            (old_gen / "export.json").write_text('{"stale": true}\n', encoding="utf-8")
+            (old_gen / "benchmark_data.json").write_text('{"stale": true}\n', encoding="utf-8")
+            os.symlink(".export.generations/old-gen", d_stale / ".export.current")
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_data_link), self.assertRaises(KeyboardInterrupt):
+                roster.publish_export_pair(d_stale, s1, b1, g1)
+            self.assertFalse((d_stale / "export.json").exists())
+            self.assertFalse((d_stale / "scoring/results/benchmark_data.json").exists())
+            self.assertFalse((d_stale / ".export.current").is_symlink())
+
+            # 3. Legacy regular files: interruption mid-migration or before generation switch preserves
+            #    the exact previous pair intact; retry switches atomically and prunes legacy-*.
+            d2 = Path(tmp, "legacy")
+            (d2 / "scoring/results").mkdir(parents=True)
+            old_s, old_b = '{"version": "legacy"}\n', '{"k": "legacy"}\n'
+            new_s, new_b = '{"version": "new"}\n', '{"k": "new"}\n'
+            new_g = hashlib.sha256((new_s + "\n" + new_b).encode("utf-8")).hexdigest()
+            (d2 / "export.json").write_text(old_s, encoding="utf-8")
+            (d2 / "scoring/results/benchmark_data.json").write_text(old_b, encoding="utf-8")
+
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_data_link), self.assertRaises(KeyboardInterrupt):
+                roster.publish_export_pair(d2, new_s, new_b, new_g)
+            self.assertEqual((d2 / "export.json").read_text(encoding="utf-8"), old_s)
+            self.assertEqual((d2 / "scoring/results/benchmark_data.json").read_text(encoding="utf-8"), old_b)
+
+            # Half-canonical or wrong-target symlink pairs must NOT be treated as canonical.
+            self.assertFalse(roster._is_canonical_export_pair(d2))  # export.json symlink, benchmark_data.json regular
+            d_half = Path(tmp, "half-canonical")
+            (d_half / "scoring/results").mkdir(parents=True)
+            (d_half / "export.json").write_text(old_s, encoding="utf-8")
+            os.symlink("../../.export.current/benchmark_data.json", d_half / "scoring/results/benchmark_data.json")
+            self.assertFalse(roster._is_canonical_export_pair(d_half))  # export.json regular, benchmark_data.json symlink
+            d_bad_exp = Path(tmp, "bad-exp-target")
+            (d_bad_exp / "scoring/results").mkdir(parents=True)
+            os.symlink("other/export.json", d_bad_exp / "export.json")
+            os.symlink("../../.export.current/benchmark_data.json", d_bad_exp / "scoring/results/benchmark_data.json")
+            self.assertFalse(roster._is_canonical_export_pair(d_bad_exp))
+            d_bad_data = Path(tmp, "bad-data-target")
+            (d_bad_data / "scoring/results").mkdir(parents=True)
+            os.symlink(".export.current/export.json", d_bad_data / "export.json")
+            os.symlink("other/benchmark_data.json", d_bad_data / "scoring/results/benchmark_data.json")
+            self.assertFalse(roster._is_canonical_export_pair(d_bad_data))
+
+            # Single-file legacy run (only export.json exists) still migrates and cleans up legacy_stage on pre-switch error.
+            d_single = Path(tmp, "single-legacy")
+            d_single.mkdir()
+            (d_single / "export.json").write_text(old_s, encoding="utf-8")
+
+            def fail_on_current_link(link_path, target):
+                if Path(link_path).name == ".export.current":
+                    raise OSError("pre-switch migration error")
+                return orig_ensure(link_path, target)
+
+            with patch.object(roster, "_ensure_symlink", side_effect=fail_on_current_link), self.assertRaises(OSError):
+                roster._migrate_legacy_export_pair(d_single)
+            self.assertEqual(list((d_single / ".export.generations").iterdir()), [])
+            self.assertTrue(roster._migrate_legacy_export_pair(d_single))
+            self.assertTrue(roster._is_canonical_export_pair(d_single))
+            self.assertEqual((d_single / "export.json").read_text(encoding="utf-8"), old_s)
+
+            # Failure during publish_export_pair's os.replace(tmp_link, .export.current) AFTER legacy migration
+            # completes must preserve BOTH migrated old files (proving legacy benchmark_data.json was snapshotted)
+            # and clean up both tmp_link and the unstaged new generation directory.
+            def fail_publish_switch(src, dst):
+                if Path(dst).name == ".export.current" and Path(src).name.startswith(".export.current."):
+                    raise OSError("simulated publish switch failure")
+                return orig_replace(src, dst)
+
+            with patch.object(roster.os, "replace", side_effect=fail_publish_switch), self.assertRaises(OSError):
+                roster.publish_export_pair(d2, new_s, new_b, new_g)
+            self.assertTrue(roster._is_canonical_export_pair(d2))
+            self.assertEqual((d2 / "export.json").read_text(encoding="utf-8"), old_s)
+            self.assertEqual((d2 / "scoring/results/benchmark_data.json").read_text(encoding="utf-8"), old_b)
+            self.assertEqual(list(d2.glob(".export.current.*.tmp")), [])
+            self.assertFalse(any(p.name.startswith(f"{new_g[:16]}-") for p in (d2 / ".export.generations").iterdir()))
+
+            # Retry completes migration, switches to new pair, and prunes legacy-* directories.
+            roster.publish_export_pair(d2, new_s, new_b, new_g)
+            self.assertTrue(roster._is_canonical_export_pair(d2))
+            self.assertEqual((d2 / "export.json").read_text(encoding="utf-8"), new_s)
+            self.assertEqual((d2 / "scoring/results/benchmark_data.json").read_text(encoding="utf-8"), new_b)
+            gen_dirs = [p.name for p in (d2 / ".export.generations").iterdir()]
+            self.assertEqual(len(gen_dirs), 1)
+            self.assertFalse(gen_dirs[0].startswith("legacy-"))
+
+            # 4. Updating an already-canonical pair never unlinks .export.current and prunes the old generation.
+            s3, b3 = '{"version": "third"}\n', '{"k": "third"}\n'
+            g3 = hashlib.sha256((s3 + "\n" + b3).encode("utf-8")).hexdigest()
+            orig_unlink = Path.unlink
+            unlinked = []
+
+            def spy_unlink(self_path, *a, **kw):
+                unlinked.append(self_path.name)
+                return orig_unlink(self_path, *a, **kw)
+
+            with patch.object(Path, "unlink", spy_unlink):
+                roster.publish_export_pair(d2, s3, b3, g3)
+            self.assertNotIn(".export.current", unlinked)
+            self.assertEqual((d2 / "export.json").read_text(encoding="utf-8"), s3)
+            self.assertEqual((d2 / "scoring/results/benchmark_data.json").read_text(encoding="utf-8"), b3)
+            self.assertEqual(len(list((d2 / ".export.generations").iterdir())), 1)
+
+            # 5. End-to-end export.main() publishes canonically under publishing(run) and preserves the
+            #    previous consistent pair when a subsequent re-export fails mid-publish.
+            reviewed(self.run, self.key, [{"path": "a.py", "line": 1, "severity": "high", "title": "T1", "message": "One."}], self.agent)
+            import fcntl
+            real_pub_export = export.publish_export_pair
+            lock_held = []
+
+            def spy_pub_export(target_run, *args, **kwargs):
+                with open(Path(target_run) / roster.REPORTS, "a+") as probe:
+                    try:
+                        fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        lock_held.append(True)
+                    else:
+                        fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                        lock_held.append(False)
+                return real_pub_export(target_run, *args, **kwargs)
+
+            with patch.object(export, "publish_export_pair", side_effect=spy_pub_export), \
+                    patch.object(sys, "argv", ["export.py", str(self.run), "--allow-incomplete"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                export.main()
+            self.assertEqual(lock_held, [True])
+            self.assertTrue(roster._is_canonical_export_pair(self.run))
+            before_exp = (self.run / "export.json").read_bytes()
+            before_bd = (self.run / "scoring/results/benchmark_data.json").read_bytes()
+            self.assertEqual(json.loads(before_exp)["data_sha256"], hashlib.sha256(before_bd).hexdigest())
+
+            # Update findings, then fail during the generation switch on re-export: previous pair remains intact & consistent.
+            reviewed(self.run, self.key, [{"path": "a.py", "line": 2, "severity": "high", "title": "T2", "message": "Two."}], self.agent)
+            with patch.object(roster.os, "replace", side_effect=fail_publish_switch), \
+                    patch.object(sys, "argv", ["export.py", str(self.run), "--allow-incomplete"]), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+                export.main()
+            self.assertEqual((self.run / "export.json").read_bytes(), before_exp)
+            self.assertEqual((self.run / "scoring/results/benchmark_data.json").read_bytes(), before_bd)
+            self.assertEqual(list(self.run.glob(".export.current.*.tmp")), [])
+            self.assertEqual(json.loads((self.run / "export.json").read_bytes())["data_sha256"],
+                             hashlib.sha256((self.run / "scoring/results/benchmark_data.json").read_bytes()).hexdigest())
 
 
 class Scoring(unittest.TestCase):
@@ -3001,8 +3259,10 @@ class Scoring(unittest.TestCase):
             self.assertEqual(results["overlap_free_cases"], 50)
             self.assertEqual({name: results["overlap_free"][name] for name in ("cases", "unjudged", "with_judge_errors", "profiles")},
                              {name: results[name] for name in ("cases", "unjudged", "with_judge_errors", "profiles")})
-            self.assertIn("Overlap-free cases: 50, which is the whole set.", (run_dir / "own-results.md").read_text())
-            self.assertNotIn("\n\nOverlap-free cases:\n", (run_dir / "own-results.md").read_text())
+            whole_md = (run_dir / "own-results.md").read_text()
+            self.assertIn("Overlap-free cases: 50, which is the whole set.", whole_md)
+            self.assertNotIn("\n\nOverlap-free cases (", whole_md)
+            self.assertEqual(whole_md.count("| Profile | TP |"), 1)
             # A folder that holds another model's judgments is refused, as an endpoint judge's is.
             (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": "claude-opus-4-5"}))
             with patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), self.assertRaises(SystemExit) as stopped:
@@ -3184,9 +3444,33 @@ class Scoring(unittest.TestCase):
             self.assertEqual((results["overlap_free"]["profiles"]["core"]["tp"], results["overlap_free"]["profiles"]["core"]["fp"]), (1, 0))
             text = (run_dir / "own-results.md").read_text()
             self.assertIn("Overlap-free cases: 49 of 50.", text)
-            self.assertIn("\n\nOverlap-free cases:\n\n| Profile | TP | FP | FN | Precision | Recall | F1 |\n"
+            self.assertIn("\n\nOverlap-free cases (1 cases judged, 48 unjudged; cases with judge errors: 0):\n\n"
+                          "| Profile | TP | FP | FN | Precision | Recall | F1 |\n"
                           "|---|---|---|---|---|---|---|\n| strict | 1 | 0 | 0 | 100.0% | 0.0% | 50.0% |", text)
             self.assertEqual(text.count("| core | 2 | 2 | 0 | 50.0% | 0.0% | 50.0% |"), 1)
+            # When the overlapping case and an overlap-free case both have judge errors, the Markdown
+            # header for the overlap-free section must show the subset's own counts (not the full roster's).
+            (folder / "evaluations.json").write_text(json.dumps({
+                urls[2]: {tool: {"tp": 1, "fp": 2, "errors_count": 1}},
+                urls[3]: {tool: {"tp": 1, "fp": 0, "errors_count": 2}},
+                urls[4]: {tool: {"tp": 0, "fp": 0, "errors_count": 0}},
+            }))
+            with patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), contextlib.redirect_stdout(io.StringIO()):
+                own_judge.main()
+            err_text = (run_dir / "own-results.md").read_text()
+            self.assertIn("3 cases judged, 47 unjudged; cases with judge errors: 2.", err_text)
+            self.assertIn("\n\nOverlap-free cases (2 cases judged, 47 unjudged; cases with judge errors: 1):\n\n", err_text)
+            # When the overlapping case itself is unjudged (skipped), whole-set unjudged (48) differs from subset unjudged (47).
+            (folder / "evaluations.json").write_text(json.dumps({
+                urls[2]: {tool: {"skipped": True}},
+                urls[3]: {tool: {"tp": 1, "fp": 0, "errors_count": 1}},
+                urls[4]: {tool: {"tp": 0, "fp": 0, "errors_count": 0}},
+            }))
+            with patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), contextlib.redirect_stdout(io.StringIO()):
+                own_judge.main()
+            skip_text = (run_dir / "own-results.md").read_text()
+            self.assertIn("2 cases judged, 48 unjudged; cases with judge errors: 1.", skip_text)
+            self.assertIn("\n\nOverlap-free cases (2 cases judged, 47 unjudged; cases with judge errors: 1):\n\n", skip_text)
 
     def test_our_judge_judges_a_changed_case_again_and_keeps_the_rest(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3958,10 +4242,29 @@ class Scoring(unittest.TestCase):
         self.assertFalse(leaked[0].parent.exists())
         with patch.object(own_judge.subprocess, "run", side_effect=fake_run):
 
-            # 5. System-only, non-user single turn, leading-dash system prompt, and structured text content parts.
-            sys_p, prompt = own_judge.render_messages([{"role": "system", "content": "Only rubric"}])
-            self.assertIsNone(sys_p)
-            self.assertEqual(prompt, "[system]\nOnly rubric")
+            # 5. System-only requests are rejected rather than demoted to user priority; non-user single turn,
+            #    leading-dash system prompt, and structured text content parts still work.
+            for sys_only in (
+                [{"role": "system", "content": "Only rubric"}],
+                [{"role": "SYSTEM", "content": "Only upper rubric"}],
+                [{"role": "developer", "content": "Only developer rubric"}],
+                [{"role": "system", "content": "Part A"}, {"role": "developer", "content": "Part B"}],
+            ):
+                with self.assertRaisesRegex(ValueError, "system-only chat messages require a non-system turn"):
+                    own_judge.render_messages(sys_only)
+            # Case-insensitive roles and empty leading system entries skipped cleanly when joining.
+            self.assertEqual(
+                own_judge.render_messages([
+                    {"role": "Developer", "content": ""},
+                    {"role": "SYSTEM", "content": "Rule"},
+                    {"role": "USER", "content": "Hi"},
+                ]),
+                ("Rule", "Hi"),
+            )
+            before_calls = len(seen)
+            with self.assertRaisesRegex(ValueError, "system-only chat messages require a non-system turn"):
+                asyncio.run(client.chat.completions.create(model="claude-sonnet-5-5", messages=[{"role": "system", "content": "Only rubric"}]))
+            self.assertEqual(len(seen), before_calls)
             sys_p, prompt = own_judge.render_messages([{"role": "assistant", "content": "Prior draft"}])
             self.assertIsNone(sys_p)
             self.assertEqual(prompt, "[assistant]\nPrior draft")
@@ -8037,6 +8340,153 @@ class Preparation(unittest.TestCase):
         # The subscription judge is frozen by the preparation, and the command that judges names the same model.
         frozen = re.search(r"--own-judge (\S+)", block).group(1)
         self.assertIn(f'"$run/own_judge.py" "$run" --model {frozen}', block)
+
+    def test_prepare_cleans_up_newly_created_target_on_failure_and_signal_but_preserves_existing(self):
+        # Finding 4 (c19): if preparation fails or is interrupted after creating the target directory,
+        # prepare.sh removes the newly created target so retrying with the same path succeeds, while
+        # a pre-existing target fails at mkdir and is never deleted.
+        prepare = Path(run.__file__).with_name("prepare.sh")
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            mode_file = tmp_path / "git_mode"
+            ready_file = tmp_path / "ready"
+
+            # Stub git: delegate top-level/archive/init to real git; control fetch/checkout/rev-parse inside martian/.
+            stub_git = bin_dir / "git"
+            stub_git.write_text(
+                "#!/bin/sh\n"
+                f"REAL_GIT={real_git!r}\n"
+                f"MODE=$(cat {str(mode_file)!r} 2>/dev/null || echo fail)\n"
+                f"BENCH={roster.MARTIAN_COMMIT!r}\n"
+                "case \"$*\" in\n"
+                "    *\"/martian fetch\"*)\n"
+                "        if [ \"$MODE\" = fail ]; then\n"
+                "            echo 'simulated transient fetch error' >&2\n"
+                "            exit 1\n"
+                "        elif [ \"$MODE\" = sleep ]; then\n"
+                f"            touch {str(ready_file)!r}\n"
+                "            sleep 30\n"
+                "            exit 1\n"
+                "        fi\n"
+                "        exit 0\n"
+                "        ;;\n"
+                "    *\"/martian checkout\"*)\n"
+                "        mkdir -p \"$2/offline\"\n"
+                "        exit 0\n"
+                "        ;;\n"
+                "    *\"/martian rev-parse HEAD\"*)\n"
+                "        printf '%s\\n' \"$BENCH\"\n"
+                "        exit 0\n"
+                "        ;;\n"
+                "esac\n"
+                "exec \"$REAL_GIT\" \"$@\"\n",
+                encoding="utf-8",
+            )
+            stub_git.chmod(0o755)
+            uv_mode_file = tmp_path / "uv_mode"
+            uv_mode_file.write_text("ok", encoding="utf-8")
+            stub_uv = bin_dir / "uv"
+            stub_uv.write_text(
+                "#!/bin/sh\n"
+                f"if [ \"$(cat {str(uv_mode_file)!r} 2>/dev/null || echo ok)\" = fail ]; then\n"
+                "    echo 'simulated uv sync error' >&2\n"
+                "    exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            stub_uv.chmod(0o755)
+
+            sub_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+            target = tmp_path / "new-run"
+
+            # 1. Transient failure after mkdir removes the target directory.
+            mode_file.write_text("fail", encoding="utf-8")
+            res_fail = subprocess.run(
+                ["sh", str(prepare), str(target), "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--help"],
+                env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertIn("simulated transient fetch error", res_fail.stderr)
+            self.assertFalse(target.exists(), "failed prepare.sh must remove newly created target")
+
+            # 2. SIGTERM, SIGINT, and SIGHUP after mkdir each remove the target directory and exit 128+sig.
+            mode_file.write_text("sleep", encoding="utf-8")
+            for sig, expected_rc in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
+                ready_file.unlink(missing_ok=True)
+                proc = subprocess.Popen(
+                    ["sh", str(prepare), str(target), "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--help"],
+                    env=sub_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                try:
+                    deadline = time.monotonic() + 15.0
+                    while not ready_file.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(ready_file.exists(), f"stub git fetch did not start for {sig}")
+                    self.assertTrue(target.exists())
+                    os.killpg(proc.pid, sig)
+                    _, term_err = proc.communicate(timeout=15)
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5)
+                self.assertEqual(proc.returncode, expected_rc, f"sig={sig} stderr={term_err!r}")
+                self.assertFalse(target.exists(), f"prepare.sh interrupted by {sig} must remove newly created target")
+
+            # 2b. Failures during uv sync or roster.py (late steps before created= clears) also remove target.
+            mode_file.write_text("ok", encoding="utf-8")
+            uv_mode_file.write_text("fail", encoding="utf-8")
+            res_uv = subprocess.run(
+                ["sh", str(prepare), str(target), "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--help"],
+                env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertNotEqual(res_uv.returncode, 0)
+            self.assertFalse(target.exists(), "uv sync failure must remove newly created target")
+
+            uv_mode_file.write_text("ok", encoding="utf-8")
+            res_roster = subprocess.run(
+                ["sh", str(prepare), str(target), "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--not-a-valid-roster-flag"],
+                env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertNotEqual(res_roster.returncode, 0)
+            self.assertFalse(target.exists(), "roster.py failure must remove newly created target")
+
+            # 3. Retrying with the exact same target path succeeds once transient errors clear,
+            #    leaves the completed target directory intact, and supports dash-prefixed relative targets.
+            res_ok = subprocess.run(
+                ["sh", str(prepare), str(target), "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--help"],
+                env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertEqual(res_ok.returncode, 0, f"stdout={res_ok.stdout!r} stderr={res_ok.stderr!r}")
+            self.assertTrue(target.is_dir())
+            self.assertTrue((target / "reviewer.json").is_file())
+            self.assertTrue((target / "roster.py").is_file())
+
+            res_dash = subprocess.run(
+                ["sh", str(prepare), "-dash-run", "--provider", "claude", "--model", "claude-sonnet-5-5", "--", "--help"],
+                cwd=str(tmp_path), env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertEqual(res_dash.returncode, 0, f"stdout={res_dash.stdout!r} stderr={res_dash.stderr!r}")
+            self.assertTrue((tmp_path / "-dash-run").is_dir())
+
+            # 4. Pre-existing target fails at mkdir and is never deleted.
+            existing = tmp_path / "existing-run"
+            existing.mkdir()
+            sentinel = existing / "keep.txt"
+            sentinel.write_text("precious", encoding="utf-8")
+            res_exists = subprocess.run(
+                ["sh", str(prepare), str(existing), "--provider", "claude", "--model", "claude-sonnet-5-5"],
+                env=sub_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertNotEqual(res_exists.returncode, 0)
+            self.assertTrue(existing.is_dir())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "precious")
 
 
 class Runner(unittest.TestCase):

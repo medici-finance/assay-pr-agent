@@ -69,12 +69,13 @@ def render_messages(messages):
     """Split an OpenAI-style `messages` sequence into `(system_prompt, prompt)` for the Claude CLI,
     preserving every message and its role in order.
 
-    Leading `system`/`developer` messages stay in `system_prompt` whenever at least one non-system
-    turn follows (passed via `--system-prompt` on argv up to `MAX_SYSTEM_ARG_BYTES` and via
-    `--system-prompt-file` above that, never demoted to user text on stdin); a NUL byte in a leading
-    system prompt raises `ValueError`. When a single `user` turn remains after leading system
-    messages, stdin carries its text directly; multiple turns or non-`user` roles carry `[role]`
-    headers so earlier turns and roles are never dropped."""
+    Leading `system`/`developer` messages stay in `system_prompt` (passed via `--system-prompt` on
+    argv up to `MAX_SYSTEM_ARG_BYTES` and via `--system-prompt-file` above that, never demoted to
+    user text on stdin). System-only requests without a following non-system turn and leading system
+    prompts containing a NUL byte both raise `ValueError` rather than demoting system instructions
+    to user-message priority. When a single `user` turn remains after leading system messages, stdin
+    carries its text directly; multiple turns or non-`user` roles carry `[role]` headers so earlier
+    turns and roles are never dropped."""
     if not isinstance(messages, (list, tuple)) or not messages:
         raise ValueError("messages must be a non-empty sequence")
     normalized = []
@@ -87,15 +88,15 @@ def render_messages(messages):
         split += 1
     leading_system = normalized[:split]
     rest = normalized[split:]
+    if not rest:
+        raise ValueError("system-only chat messages require a non-system turn to preserve system role in the Claude CLI")
     system_prompt = None
-    if leading_system and rest:
+    if leading_system:
         candidate = "\n\n".join(text for _, text in leading_system if text)
         if candidate:
             if "\x00" in candidate:
                 raise ValueError("leading system prompt contains a NUL byte and cannot preserve system role")
             system_prompt = candidate
-    elif leading_system and not rest:
-        rest = normalized
     if len(rest) == 1 and rest[0][0].lower() == "user":
         prompt = rest[0][1]
     else:
@@ -332,9 +333,16 @@ def score(run, folder, model, tool, evaluations, frozen, alone, exported, freeze
     lines += [f"| {profile} | {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | "
               f"{row['f1']:.1%} |" for profile, row in results["profiles"].items() if row]
     if free is not None and len(free) < len(urls):
-        lines += ["", "Overlap-free cases:", "", *table]
+        subset = results["overlap_free"]
+        lines += [
+            "",
+            f"Overlap-free cases ({subset['cases']} cases judged, {subset['unjudged']} unjudged; "
+            f"cases with judge errors: {len(subset['with_judge_errors'])}):",
+            "",
+            *table,
+        ]
         lines += [f"| {profile} | {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | "
-                  f"{row['f1']:.1%} |" for profile, row in results["overlap_free"]["profiles"].items() if row]
+                  f"{row['f1']:.1%} |" for profile, row in subset["profiles"].items() if row]
     page = "\n".join(lines) + "\n"
     generation = report_generation(results, page)
     results["report_generation"] = generation
