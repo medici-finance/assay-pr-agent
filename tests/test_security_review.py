@@ -1026,17 +1026,25 @@ class SecurityRequestTests(unittest.TestCase):
         done = json.dumps({"state": "reviewed", "publication": "posted-or-already-present"}).encode()
         settings = {"REVIEW_MAX_INPUT_TOKENS": "4000", "REVIEW_SECURITY_MAX_INPUT_TOKENS": "9000",
                     "REVIEW_MAX_FINDINGS": "2", "REVIEW_PRE_EXISTING_ADVISORIES": "1", "REVIEW_HISTORY_SIGNALS": "1"}
-        with patch.dict(os.environ, settings), patch("cursor_pr.poll.supervised", return_value=done) as run, \
-                patch("cursor_pr.poll.history.interval", return_value=0):
-            self.assertEqual(run_review(self.on, 3, self.state, "security"), "reviewed")
-        argv = run.call_args.args[0]
-        self.assertIn("--security", argv)
-        for absent in ("--tier", "--max-findings", "--pre-existing-advisories", "--visual", "--history-signals"):
-            self.assertNotIn(absent, argv)
-        self.assertEqual(argv[argv.index("--max-input-tokens") + 1], "9000")
-        forwarded = json.loads(run.call_args.kwargs["env"]["REVIEW_FORGE_PROJECT"])
-        self.assertIs(forwarded["security_review"], True)
-        self.assertTrue(project_from(forwarded).security_review)
+        cloudflare_on = project_from(dict(provider="github", url="https://github.com/acme/app",
+                                          requester_ids=[7], checkout=str(self.state),
+                                          security_review=True, security_cloudflare=True))
+        for project, cloudflare_enabled in ((self.on, False), (cloudflare_on, True)):
+            with self.subTest(security_cloudflare=cloudflare_enabled):
+                with patch.dict(os.environ, settings), patch("cursor_pr.poll.supervised", return_value=done) as run, \
+                        patch("cursor_pr.poll.history.interval", return_value=0):
+                    self.assertEqual(run_review(project, 3, self.state, "security"), "reviewed")
+                argv = run.call_args.args[0]
+                self.assertIn("--security", argv)
+                for absent in ("--tier", "--max-findings", "--pre-existing-advisories", "--visual", "--history-signals"):
+                    self.assertNotIn(absent, argv)
+                self.assertEqual(argv[argv.index("--max-input-tokens") + 1], "9000")
+                forwarded = json.loads(run.call_args.kwargs["env"]["REVIEW_FORGE_PROJECT"])
+                self.assertIs(forwarded["security_review"], True)
+                self.assertIs(forwarded["security_cloudflare"], cloudflare_enabled)
+                child_project = project_from(forwarded)
+                self.assertTrue(child_project.security_review)
+                self.assertIs(child_project.security_cloudflare, cloudflare_enabled)
 
     def test_a_child_in_a_disabled_project_refuses_before_any_forge_read(self):
         args = cli.parser().parse_args(["--change", "acme/app#3", "--security", "--max-input-tokens", "100"])
