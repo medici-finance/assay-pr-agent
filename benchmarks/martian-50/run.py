@@ -133,6 +133,15 @@ def _signal_stop():
 
 
 def _run_cancellable(command, *, timeout, **kwargs):
+    child_env = kwargs.get("env")
+    if child_env is not None and child_env.get("PYTHONPATH") == str(root / "reviewer/src"):
+        with TemporaryDirectory() as pycache_prefix:
+            kwargs["env"] = dict(child_env, PYTHONPYCACHEPREFIX=pycache_prefix, PYTHONDONTWRITEBYTECODE="1")
+            return _start_and_wait(command, timeout=timeout, **kwargs)
+    return _start_and_wait(command, timeout=timeout, **kwargs)
+
+
+def _start_and_wait(command, *, timeout, **kwargs):
     """Start `command` in its own process group atomically with `stop` under `_STOP_LOCK`, then wait.
 
     Returns None without starting `command` if `stop` is already set when `_STOP_LOCK` is acquired.
