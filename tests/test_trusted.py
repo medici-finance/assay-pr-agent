@@ -977,6 +977,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.calls.append(argv)
         joined = " ".join(argv)
         kind = ("user" if argv[4].startswith("users/") else "runs" if "actions/runs" in joined
+                else "created" if "/events?" in joined
                 else "events" if "timelineItems" in joined else "edits" if "userContentEdits" in joined
                 else "comments" if "comments(first" in joined
                 else "reviews" if "reviews(first" in joined else "meta")
@@ -1007,6 +1008,49 @@ class TrustedScriptTests(unittest.TestCase):
     @staticmethod
     def comment(at, body="/admit", account=100, kind="User", edited=None):
         return dict(id=account, type=kind, at=at, body=body, edited=edited, commit=None)
+
+    def test_cloud_publisher_is_review_only_and_requires_the_exact_snapshot(self):
+        self.repository = "medici-finance/assay-pr-agent"
+        address = f"{self.repository}#5"
+        self.pull(state="OPEN", isDraft=True, headRefName="maintenance-pilot/auto-pr-" + "a" * 24,
+                  headRepository=dict(nameWithOwner=self.repository))
+        self.answers["meta"]["author"] = dict(__typename="Bot", databaseId=368415146)
+        opened = {"actor": 368415146, "number": 5, "head": HEAD,
+                  "branch": self.answers["meta"]["headRefName"], "base": "main"}
+        self.answers["created"] = [opened]
+        digest = trusted_script_digest(self.script, self.answers["meta"])
+        flags = ("--expect-head", HEAD, "--expect-digest", digest)
+
+        code, output = self.run_script("review", address, *flags)
+        self.assertEqual(code, 0)
+        self.assertIn("cloud trusted for review only; author trusted: no", output)
+        self.assertEqual(self.run_script("item", address, *flags)[0], 1)
+        self.assertEqual(self.run_script("check", "id:368415146@github.com")[0], 1)
+        self.assertEqual(self.run_script("review", address)[0], 2)
+        self.assertEqual(self.run_script("review", address, *flags, "--require-admission")[0], 2)
+        self.assertEqual(self.run_script("review", address, *flags[:2], "--expect-digest", "0" * 64)[0], 1)
+        self.assertEqual(self.run_script("review", address, "--expect-head", "1" * 40, *flags[2:])[0], 1)
+
+        draft = self.answers["meta"]
+        for untrusted in (
+            {"author": {"__typename": "Bot", "databaseId": 99}},
+            {"headRepository": {"nameWithOwner": "another/assay-pr-agent"}},
+            {"headRefName": "feature"},
+            {"state": "CLOSED"},
+            {"isDraft": False},
+            {"lastEditedAt": self.LATE},
+        ):
+            with self.subTest(untrusted=untrusted):
+                self.answers["meta"] = draft | untrusted
+                self.assertEqual(self.run_script("review", address, *flags)[0], 1)
+        self.answers["meta"] = draft
+        for creation_events in ([], [opened | {"head": "1" * 40}], [opened | {"actor": 99}],
+                                [opened | {"number": 6}], [opened | {"base": "other"}]):
+            self.answers["created"] = creation_events
+            self.assertEqual(self.run_script("review", address, *flags)[0], 1)
+        self.answers["created"] = [opened]
+        self.answers["events"] = [{"__typename": "HeadRefForcePushedEvent", "createdAt": self.LATE}]
+        self.assertEqual(self.run_script("review", address, *flags)[0], 1)
 
     def test_check_answers_by_id_and_looks_a_github_login_up(self):
         for account, code in (("id:100@github.com", 0), ("id:200@github.com", 1), ("id:200@gitlab.example.com", 0),
