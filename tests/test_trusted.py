@@ -619,6 +619,26 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("In all cases an agent merge requires `author trusted: yes`", section)
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --merge --match-head-commit <head>`", section)
 
+    def test_cloud_merge_delegation_is_limited_to_verified_heads(self):
+        cloud = self.section("AGENTS.md", "### Cloud coordinator")
+        for rule in ("designated cloud coordinator to merge eligible pull requests unattended",
+                     "only merges from this repository into `main`",
+                     "Those changes require a human merge",
+                     "Require exit 0 and `author trusted: yes`",
+                     "independent approval of the exact patch", "publisher’s numeric bot identity",
+                     "recorded base as its only parent", "reproduces its tree",
+                     "Match the recorded base SHA to the approved task",
+                     "git merge-base --is-ancestor <recorded-base> <current-main>",
+                     "independent internal review, the full test suite, successful required CI",
+                     "a successful deployed review at the required tier for the exact head",
+                     "a draft or a blocking finding stops the merge",
+                     "Bind the merge to the reviewed SHA"):
+            self.assertIn(rule, cloud)
+        trust = self.section("AGENTS.md", "## Trusted submitters")
+        self.assertIn("Recheck both immediately before merging", trust)
+        self.assertIn("it must cover the source issue and the separate publication checks must pass", trust)
+        self.assertIn("`sha` set to the full checked head", trust)
+
     def test_the_documented_push_recipe_must_be_complete_and_unique(self):
         allowed = f"then run `{CHECKED_PUSH_RECIPE}`."
         self.assertEqual(documented_push_recipes(allowed), (1, []))
