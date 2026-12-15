@@ -627,6 +627,8 @@ class RecipeTests(unittest.TestCase):
                      "Require exit 0 and `author trusted: yes`",
                      "independent approval of the exact patch", "publisher’s numeric bot identity",
                      "recorded base as its only parent", "reproduces its tree",
+                     "Match the recorded base SHA to the approved task",
+                     "git merge-base --is-ancestor <recorded-base> <current-main>",
                      "independent internal review, the full test suite, successful required CI",
                      "a successful deployed review at the required tier for the exact head",
                      "a draft or a blocking finding stops the merge",
