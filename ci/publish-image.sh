@@ -79,7 +79,20 @@ fi
 # sibling image builds on their default registries.
 set --
 if [ "$check_only" = 1 ] && [ "$build_context" = . ]; then
-    set -- --build-arg BASE_LIBRARY=mirror.gcr.io/library
+    # The mirror caches a subset of tags. Probe the actual Dockerfile inputs
+    # before selecting it, falling back to the default on any miss.
+    bases=$(sed -n 's|^FROM .*[$]{BASE_LIBRARY}/\([^ ]*\).*|\1|p' "$(dirname "$0")/../Dockerfile" | sort -u)
+    if [ -n "$bases" ]; then
+        set -- --build-arg BASE_LIBRARY=mirror.gcr.io/library
+        while IFS= read -r base; do
+            if ! docker buildx imagetools inspect "mirror.gcr.io/library/$base" >/dev/null 2>&1; then
+                set --
+                break
+            fi
+        done <<EOF
+$bases
+EOF
+    fi
 fi
 docker build --platform "$build_platforms" "$@" \
     --label "org.opencontainers.image.source=$SOURCE_URL" \
