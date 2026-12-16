@@ -619,6 +619,18 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("In all cases an agent merge requires `author trusted: yes`", section)
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --merge --match-head-commit <head>`", section)
 
+    def test_cloud_review_delegation_requires_a_verified_draft(self):
+        cloud = self.section("AGENTS.md", "### Cloud review requests")
+        for rule in ("only while the operator enables it", "exclusive cloud claim",
+                     "A hold on the source issue or draft stops the request",
+                     "private authenticated handoff", "Never act as a human",
+                     "current `main` checker’s `review` command to exit 0",
+                     "explicitly confirm the verified cloud publisher draft",
+                     "repository, PR number, full head, text digest and mid tier",
+                     "one retry after a reported failure and 30-minute deadline",
+                     "no admission, approval, push, draft promotion or merge authority"):
+            self.assertIn(rule, cloud)
+
     def test_cloud_merge_delegation_is_limited_to_verified_heads(self):
         cloud = self.section("AGENTS.md", "### Cloud coordinator")
         for rule in ("designated cloud coordinator to merge eligible pull requests unattended",
