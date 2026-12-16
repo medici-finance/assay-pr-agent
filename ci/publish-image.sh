@@ -75,7 +75,13 @@ if [ "$check_only" = 1 ]; then
 elif [ "$REF_KIND" = tag ]; then
     image="$IMAGE_REPOSITORY:$aliases"
 fi
-docker build --platform "$build_platforms" \
+# Hosted PR jobs can hit Docker Hub's shared login limit. Keep release and
+# sibling image builds on their default registries.
+set --
+if [ "$check_only" = 1 ] && [ "$build_context" = . ]; then
+    set -- --build-arg BASE_LIBRARY=mirror.gcr.io/library
+fi
+docker build --platform "$build_platforms" "$@" \
     --label "org.opencontainers.image.source=$SOURCE_URL" \
     --label "org.opencontainers.image.revision=$COMMIT_SHA" \
     --label "org.opencontainers.image.created=$built_at" \

@@ -75,6 +75,15 @@ def option(call, flag):
 
 
 class PublishedTagsTests(unittest.TestCase):
+    def test_only_reviewer_checks_use_the_public_mirror(self):
+        for env, mirrored in (({"CHECK_ONLY": "1"}, True), ({}, False),
+                              ({"CHECK_ONLY": "1", "BUILD_CONTEXT": "code-intel"}, False)):
+            calls = []
+            publish("branch", "main", calls, env_extra=env)
+            [build] = [line for line in calls if line.startswith("build ")]
+            self.assertEqual("--build-arg BASE_LIBRARY=mirror.gcr.io/library" in build, mirrored)
+
+
     def test_a_main_build_publishes_the_commit_and_the_branch_aliases(self):
         self.assertEqual(publish("branch", "main"), [REPO + ":sha-" + COMMIT, REPO + ":main", REPO + ":latest"])
 
