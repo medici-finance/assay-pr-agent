@@ -42,7 +42,7 @@ def publish(kind, name, calls_out=None, root=None, env_extra=None, cwd=None, che
             # The log path comes through the environment, quoted, so spaces in it are safe.
             # `docker info` reports the containerd image store unless STUB_CLASSIC_STORE is set.
             f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n'
-                    'if [ "$1" = buildx ] && [ -n "${STUB_MIRROR_MISS:-}" ]; then exit 1; fi\n'
+                    'case "$*:${STUB_MIRROR_MISS:-}" in *BASE_LIBRARY=mirror.gcr.io/library*:1) exit 1;; esac\n'
                     'if [ "$1" = info ] && [ -z "${STUB_CLASSIC_STORE:-}" ]; then\n'
                     '  echo \'[["driver-type","io.containerd.snapshotter.v1"]]\'\nfi\n')
         os.chmod(stub, 0o755)
@@ -82,16 +82,15 @@ class PublishedTagsTests(unittest.TestCase):
             calls = []
             publish("branch", "main", calls, env_extra=env)
             [build] = [line for line in calls if line.startswith("build ")]
-            probes = [line.split("/")[-1].split(":")[0] for line in calls if line.startswith("buildx ")]
-            self.assertEqual(probes, ["golang", "node", "python"] if mirrored else [])
             self.assertEqual("--build-arg BASE_LIBRARY=mirror.gcr.io/library" in build, mirrored)
 
 
     def test_a_missing_mirror_tag_falls_back_to_the_default_registry(self):
         calls = []
         publish("pull_request", "1/merge", calls, env_extra={"CHECK_ONLY": "1", "STUB_MIRROR_MISS": "1"})
-        [build] = [line for line in calls if line.startswith("build ")]
-        self.assertNotIn("BASE_LIBRARY=", build)
+        [first, fallback] = [line for line in calls if line.startswith("build ")]
+        self.assertEqual(first.replace(" --build-arg BASE_LIBRARY=mirror.gcr.io/library", ""), fallback)
+        self.assertNotIn("BASE_LIBRARY=", fallback)
 
     def test_a_main_build_publishes_the_commit_and_the_branch_aliases(self):
         self.assertEqual(publish("branch", "main"), [REPO + ":sha-" + COMMIT, REPO + ":main", REPO + ":latest"])

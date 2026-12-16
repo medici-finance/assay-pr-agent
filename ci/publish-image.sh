@@ -75,33 +75,23 @@ if [ "$check_only" = 1 ]; then
 elif [ "$REF_KIND" = tag ]; then
     image="$IMAGE_REPOSITORY:$aliases"
 fi
-# Hosted PR jobs can hit Docker Hub's shared login limit. Keep release and
-# sibling image builds on their default registries.
-set --
+build_image() {
+    docker build --platform "$build_platforms" "$@" \
+        --label "org.opencontainers.image.source=$SOURCE_URL" \
+        --label "org.opencontainers.image.revision=$COMMIT_SHA" \
+        --label "org.opencontainers.image.created=$built_at" \
+        --build-arg "REVIEW_BUILD_SHA=$COMMIT_SHA" \
+        --build-arg "REVIEW_BUILD_TAGS=$aliases" \
+        --build-arg "REVIEW_BUILD_TIMESTAMP=$built_at" \
+        -t "$image" "$build_context"
+}
+# A hosted PR job may hit Docker Hub's shared login limit. Retry the same
+# build once at the default registry if the mirror cannot supply it.
 if [ "$check_only" = 1 ] && [ "$build_context" = . ]; then
-    # The mirror caches a subset of tags. Probe the actual Dockerfile inputs
-    # before selecting it, falling back to the default on any miss.
-    bases=$(sed -n 's|^FROM .*[$]{BASE_LIBRARY}/\([^ ]*\).*|\1|p' "$(dirname "$0")/../Dockerfile" | sort -u)
-    if [ -n "$bases" ]; then
-        set -- --build-arg BASE_LIBRARY=mirror.gcr.io/library
-        while IFS= read -r base; do
-            if ! docker buildx imagetools inspect "mirror.gcr.io/library/$base" >/dev/null 2>&1; then
-                set --
-                break
-            fi
-        done <<EOF
-$bases
-EOF
-    fi
+    build_image --build-arg BASE_LIBRARY=mirror.gcr.io/library || build_image
+else
+    build_image
 fi
-docker build --platform "$build_platforms" "$@" \
-    --label "org.opencontainers.image.source=$SOURCE_URL" \
-    --label "org.opencontainers.image.revision=$COMMIT_SHA" \
-    --label "org.opencontainers.image.created=$built_at" \
-    --build-arg "REVIEW_BUILD_SHA=$COMMIT_SHA" \
-    --build-arg "REVIEW_BUILD_TAGS=$aliases" \
-    --build-arg "REVIEW_BUILD_TIMESTAMP=$built_at" \
-    -t "$image" "$build_context"
 if [ "$run_suite" = 1 ]; then
     # Stream the tests, the bench suite, the k8s manifest and the CI files they exercise into the
     # running image so this also works with a remote Docker daemon.
