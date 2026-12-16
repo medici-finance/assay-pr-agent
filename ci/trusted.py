@@ -2,6 +2,7 @@
 
 Usage: python3 ci/trusted.py check <login@github.com|id:numeric-id@installation>
        python3 ci/trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX [--require-admission]]
+       python3 ci/trusted.py review <owner/repo#N> --expect-head SHA --expect-digest HEX
        python3 ci/trusted.py digest <file.json>
        python3 ci/trusted.py validate <dotenv file>
 
@@ -71,6 +72,9 @@ except Exception as err:  # noqa: BLE001  Without the list's reader nothing can 
     sys.exit(2)
 
 HOST = "github.com"
+CLOUD_REPOSITORY = "medici-finance/assay-pr-agent"
+CLOUD_PUBLISHER_ID = 368415146
+CLOUD_BRANCH = re.compile(r"maintenance-pilot/auto-(?:pr-)?[0-9a-f]{24}")
 ACCOUNT = re.compile(rf"(?:id:([1-9][0-9]{{0,18}})|({trusted.LOGIN}))@({trusted.INSTALLATION})")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 ITEM = re.compile(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})")
@@ -85,7 +89,7 @@ META = """query($owner: String!, $name: String!, $number: Int!) {
       __typename
       ... on Issue { %(author)s title body state createdAt updatedAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
       ... on PullRequest {
-        %(author)s title body state createdAt updatedAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName baseRefName headRepository { nameWithOwner }
+        isDraft %(author)s title body state createdAt updatedAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName baseRefName headRepository { nameWithOwner }
       }
     }
   }
@@ -136,6 +140,7 @@ EDITS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: Str
 }"""
 USAGE = ("usage: trusted.py check <login@github.com|id:N@installation> | "
          "trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX [--require-admission]] | "
+         "trusted.py review <owner/repo#N> --expect-head SHA --expect-digest HEX | "
          "trusted.py digest <file.json> | "
          "trusted.py validate <dotenv file>")
 
@@ -335,7 +340,23 @@ def found_admits(commands, text=None, head=None):
     return " and ".join(", ".join(posted).rsplit(", ", 1)), "; ".join(why)
 
 
-def decide(entries, address, loops=frozenset(), admission=False, expect_head=None):
+def cloud_review_draft(node, timeline):
+    author = node.get("author") or {}
+    return (
+        node.get("repository") == CLOUD_REPOSITORY
+        and (node.get("headRepository") or {}).get("nameWithOwner") == CLOUD_REPOSITORY
+        and node.get("__typename") == "PullRequest"
+        and node.get("state") == "OPEN"
+        and node.get("isDraft") is True
+        and author.get("__typename") == "Bot"
+        and account_id(author) == CLOUD_PUBLISHER_ID
+        and CLOUD_BRANCH.fullmatch(node.get("headRefName") or "") is not None
+        and node.get("lastEditedAt") is None
+        and not timeline
+    )
+
+
+def decide(entries, address, loops=frozenset(), admission=False, expect_head=None, *, review=False):
     match = ITEM.fullmatch(address)
     if not match:
         raise ValueError("name an item as owner/repo#number")
@@ -372,6 +393,17 @@ def decide(entries, address, loops=frozenset(), admission=False, expect_head=Non
     # review and fix it, but never as a trusted author's.
     loop_issue = not pull and account_id(author) in loop_ids
     timeline = events(owner, name, number, pull)
+    if review and cloud_review_draft(node, timeline):
+        # GitHub's original opened event retains the SHA the App opened, even if
+        # someone advances the branch or the PR's base acquires earlier commits.
+        opened = rows(["api", "--paginate", f"repos/{CLOUD_REPOSITORY}/events?per_page=100",
+                       "--jq", '.[] | select(.type == "PullRequestEvent" and .payload.action == "opened")'
+                       ' | {actor: .actor.id, number: .payload.number, head: .payload.pull_request.head.sha,'
+                       ' branch: .payload.pull_request.head.ref, base: .payload.pull_request.base.ref}'],
+                      "the cloud draft creation events")
+        if {"actor": CLOUD_PUBLISHER_ID, "number": number, "head": head,
+            "branch": node["headRefName"], "base": node["baseRefName"]} in opened:
+            return True, f"{address}: verified cloud publisher draft{at(head)}", node | {"standing": "cloud"}
     history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
     # A loop account's edit is not a person's: it counts as an edit by someone off the list. With
     # `admission` (--require-admission) the author's standing counts for nothing: only an admission does.
@@ -444,7 +476,7 @@ def decide(entries, address, loops=frozenset(), admission=False, expect_head=Non
 # What must not change between the first read of an item and the read after its admission evidence.
 # updatedAt moves with any event too (a close and reopen, a rename and back), and with any new comment,
 # which then only makes the check run again.
-SNAPSHOT = ("repository", "__typename", "state", "updatedAt", "title", "body", "lastEditedAt", "editor", "headRefOid", "headRefName", "baseRefName",
+SNAPSHOT = ("repository", "__typename", "state", "isDraft", "updatedAt", "title", "body", "lastEditedAt", "editor", "headRefOid", "headRefName", "baseRefName",
             "headRepository", "author")
 
 
@@ -454,9 +486,11 @@ def digest(title, body):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def item(entries, address, expect_head=None, expect_digest=None, loops=frozenset(), admission=False):
+def item(entries, address, expect_head=None, expect_digest=None, loops=frozenset(), admission=False, *, review=False):
     """decide(), bound to the snapshot it judged: the head and the digest of the title and body."""
-    allowed, why, node = decide(entries, address, loops, admission, expect_head)
+    if review and (admission or expect_head is None or expect_digest is None):
+        raise ValueError("review needs both --expect-head and --expect-digest")
+    allowed, why, node = decide(entries, address, loops, admission, expect_head, review=review)
     if not allowed:
         return False, why
     # The item, its events, comments and reviews are separate reads. An edit or push between the
@@ -475,6 +509,8 @@ def item(entries, address, expect_head=None, expect_digest=None, loops=frozenset
     if expect_digest is not None and expect_digest != text:
         return False, (f"{address}: the title or body is not what you expected; read the item again, or, right "
                        "after your own push, follow AGENTS.md step 4")
+    if node.get("standing") == "cloud":
+        return True, f"{why}; digest {text}; cloud trusted for review only; author trusted: no"
     base = f"; base {node.get('baseRefName')}" if head is not None else ""
     # Whether the author is on the list, not merely admitted: an admission grants automation, never a
     # merge, so a loop merges only an item whose author is trusted (AGENTS.md).
@@ -521,7 +557,7 @@ def options(argv):
 
 
 def main(argv):
-    parsed = options(argv) if len(argv) >= 3 and argv[1] == "item" else None
+    parsed = options(argv) if len(argv) >= 3 and argv[1] in ("item", "review") else None
     if not (parsed or (len(argv) == 3 and argv[1] in ("check", "digest", "validate") and not argv[2].startswith("-"))):
         print(USAGE, file=sys.stderr)
         return 2
@@ -536,7 +572,11 @@ def main(argv):
             print(f"valid: {len(entries)} entries, {len(loops)} loop account{'' if len(loops) == 1 else 's'}")
             return 0
         entries, loops = configuration()
-        allowed, why = check(entries, argv[2], loops) if argv[1] == "check" else item(entries, *parsed[:3], loops=loops, admission=parsed[3])
+        if argv[1] == "check":
+            allowed, why = check(entries, argv[2], loops)
+        else:
+            allowed, why = item(entries, *parsed[:3], loops=loops, admission=parsed[3],
+                                review=argv[1] == "review")
     except (trusted.TrustError, Undecided, ValueError) as err:
         print(f"trusted: {err}", file=sys.stderr)
         return 2
