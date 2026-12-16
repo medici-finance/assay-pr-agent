@@ -1,8 +1,9 @@
 ARG GIT_VERSION=2.56.1
+ARG BASE_LIBRARY=docker.io/library
 # Published for linux/amd64 and linux/arm64. The Go tools are pure Go (CGO_ENABLED=0), so their
 # stages run on the build host and cross-compile for the target, which keeps an emulated arm64
 # build from compiling them under QEMU. Everything else runs on the target platform.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS forge
+FROM --platform=$BUILDPLATFORM ${BASE_LIBRARY}/golang:1.27.4-bookworm AS forge
 ARG TARGETOS TARGETARCH
 ENV GOTOOLCHAIN=local GOOS=$TARGETOS GOARCH=$TARGETARCH
 # Assay v1.0.98, whose forge library adds review-thread operations.
@@ -24,7 +25,7 @@ RUN qualgen_commit=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf \
        -ldflags="-X main.qualgenVersion=v1.0.96" -o /out/qualgen .
 
 # The published binaries still embed affected Go versions or modules.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS scanners
+FROM --platform=$BUILDPLATFORM ${BASE_LIBRARY}/golang:1.27.4-bookworm AS scanners
 ARG TARGETOS TARGETARCH
 ENV GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH
 WORKDIR /src/scanners
@@ -43,11 +44,11 @@ RUN git init -q /actionlint \
 
 FROM ghcr.io/astral-sh/uv:0.9.26 AS uv
 FROM registry.k8s.io/git-sync/git-sync:v4.8.1@sha256:6eabb33faf08810811756f364a8e2ec9a3a2622363352e469f7bef78cc2294f5 AS sync
-FROM node:22-bookworm-slim AS models
+FROM ${BASE_LIBRARY}/node:22-bookworm-slim AS models
 RUN npm install --prefix /opt/model-clis @openai/codex@0.171.0 @anthropic-ai/claude-code@2.1.331
 # Build the pinned upstream release with Debian Git's GnuTLS-backed HTTP transport.
 # Built from source on purpose (#56): Debian ships no Git this new, and the upstream tarball is pinned and checksum-verified.
-FROM python:3.12-slim-trixie AS git-build
+FROM ${BASE_LIBRARY}/python:3.12-slim-trixie AS git-build
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG GIT_VERSION
 # hadolint ignore=DL3008
@@ -65,7 +66,7 @@ RUN curl --fail --silent --show-error --location --retry 3 \
     && install -D -m 0644 "/tmp/git-${GIT_VERSION}/COPYING" /git-root/usr/local/share/doc/git/COPYING
 
 # git-sync uses the Git 2.46+ config subcommands.
-FROM python:3.12-slim-trixie
+FROM ${BASE_LIBRARY}/python:3.12-slim-trixie
 # pipefail: a failed download or checksum must fail the RUN, not hide behind a pipe.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG TARGETARCH
