@@ -631,6 +631,16 @@ class RecipeTests(unittest.TestCase):
                      "no admission, approval, push, draft promotion or merge authority"):
             self.assertIn(rule, cloud)
 
+    def test_cloud_conflict_sync_requires_exact_independent_approval(self):
+        sync = self.section("AGENTS.md", "### Cloud conflict resolution")
+        for rule in ("one fast-forward update", "exclusive cloud claim",
+                     "human to review and approve the exact tested resolution",
+                     "outside the worker's control", "full source head, title and body digest",
+                     "exactly two parents in order", "again immediately before pushing",
+                     "author trusted: yes", "explicit expected-head lease",
+                     "without repeating the push", "Require fresh validation, CI and deployed review"):
+            self.assertIn(rule, sync)
+
     def test_cloud_merge_delegation_is_limited_to_verified_heads(self):
         cloud = self.section("AGENTS.md", "### Cloud coordinator")
         for rule in ("designated cloud coordinator to merge eligible pull requests unattended",

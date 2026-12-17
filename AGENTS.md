@@ -137,6 +137,16 @@ Use a private authenticated handoff to the deployed reviewer. This is the sole e
 
 Bind the handoff to the repository, PR number, full head, text digest and mid tier. The reviewer must enforce that head. Persist the request and its outcome across restarts. Skip pending or successful reviews and reconcile uncertain results before another write. Apply step 2’s receipt checks, one retry after a reported failure and 30-minute deadline. A request grants no admission, approval, push, draft promotion or merge authority.
 
+### Cloud conflict resolution
+
+The owner separately authorizes the designated cloud publisher to make one fast-forward update to a trusted author's conflicting draft branch. This grant applies only to an open, unassigned draft from this repository into `main`, under an exclusive cloud claim. It never covers the default branch, a fork, a held item, a publisher draft or a change to automation rules, trust, review policy or CI. A worker cannot authorize a push.
+
+Require a human to review and approve the exact tested resolution and public commit text in operator-controlled configuration outside the worker's control. Bind the approval to the active policy, publisher installation, repository, PR number, branch, full source head, title and body digest, current `main`, patch digest and resulting tree. Only for this mechanical sync, the human review of the complete resolution and passing tests on the combined tree may stand in for the pre-push review procedure. Keep the publication checklist. Rebuild the approved tree independently. The commit must have exactly two parents in order, the approved draft head and the approved `main`. Include no other edits.
+
+Before preparation and again immediately before pushing, verify the approval, exclusive claim, live refs, draft status, target and holds. Require the current `main` item checker to return exit 0 and `author trusted: yes` for the exact draft head and text. Record the installation, approval and intended commit durably before the write. Use the ancestry check and explicit expected-head lease in [Trusted submitters](#trusted-submitters). Never overwrite a moved branch. Reconcile against the recorded commit after an interruption. Hold an uncertain result for a human without repeating the push.
+
+This grant does not authorize admission, review requests, draft promotion or merging a pull request. Keep all findings open until answered. Require fresh validation, CI and deployed review on the resulting head before merge.
+
 ### Coordinating parallel sessions
 
 Use a distinct session name for each coordinator. Keep one writing session per issue and its pull request. Other sessions may inspect the item or review a captured commit. The writing session handles follow-ups, branch pushes, deployed review requests and the merge check.
