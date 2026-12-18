@@ -641,6 +641,17 @@ class RecipeTests(unittest.TestCase):
                      "without repeating the push", "Require fresh validation, CI and deployed review"):
             self.assertIn(rule, sync)
 
+    def test_cloud_readiness_requires_a_separate_verified_turn(self):
+        ready = self.section("AGENTS.md", "### Marking a cloud draft ready")
+        for rule in ("designated cloud coordinator", "Both this delegation and the merge delegation",
+                     "exclusive cloud claim", "every cloud merge check", "exact published head with no findings",
+                     "Never reconstruct a missing record", "Immediately before marking ready, repeat all",
+                     "source issue eligibility and trust", "unassigned draft status", "without repeating the write",
+                     "If someone restores draft status, leave it there", "separate merge turn must repeat"):
+            self.assertIn(rule, ready)
+        trust = self.section("AGENTS.md", "## Trusted submitters")
+        self.assertIn("immediately before marking ready", trust)
+
     def test_cloud_merge_delegation_is_limited_to_verified_heads(self):
         cloud = self.section("AGENTS.md", "### Cloud coordinator")
         for rule in ("designated cloud coordinator to merge eligible pull requests unattended",
