@@ -723,7 +723,7 @@ def imported_module(alias, importer, parents):
     return None
 
 
-def call_lines(parsed, name, source):
+def call_lines(parsed, name, source, *, package_shadows=None):
     """Lines that call the module-level function `name` defined in `source`, read with Python's scopes.
 
     A bare call counts when the name is not bound in the calling scope, or is imported from that
@@ -747,6 +747,7 @@ def call_lines(parsed, name, source):
     # A star import from another module can bind any name: an unbound name there is not known to be ours.
     stars = not starred <= own
     verdicts = {}
+    package_attributes = {}
 
     def ours(bindings, rest=None):
         """Whether what binds a called name (rest is None) or a dotted chain's root is the source's.
@@ -767,7 +768,17 @@ def call_lines(parsed, name, source):
                          for item, module in zip(bindings, modules)))
         modules, bare = verdicts[id(bindings)]
         # Every module the root may be, followed by the rest of the chain, must be a name of the source.
-        return bare if rest is None else modules <= {module.removesuffix(rest) for module in own if module.endswith(rest)}
+        if rest is None:
+            return bare
+        if not modules <= {module.removesuffix(rest) for module in own if module.endswith(rest)}:
+            return False
+        if package_shadows is not None and id(bindings) not in package_attributes:
+            package_attributes[id(bindings)] = any(
+                isinstance(item, ast.alias) and isinstance(parent := parents.get(id(item)), ast.ImportFrom)
+                and parent.level and parent.module is None and package_shadows(parsed.path, parent.level, item.name)
+                for item in bindings
+            )
+        return not package_attributes.get(id(bindings), False)
     found = set()
     for node, envs in sites:
         function = node.func
@@ -1299,12 +1310,42 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             yield ancestor
 
     callers = {}
+    changed_packages = {file.path for file in files if file.path.rsplit("/", 1)[-1] == "__init__.py"}
+
+    @lru_cache(maxsize=64)
+    def package_exports(path):
+        if path not in changed_packages or not readable(path):
+            return frozenset()
+        _, parsed = blobs.parsed(path)
+        if parsed is None or not parsed.python:
+            return frozenset()
+        # Count an explicit import from another relative module only when it is the package's
+        # sole binding for that name. Leave dynamic exports, assignments and re-exports alone.
+        bindings = scope_bindings(parsed.tree)
+        if "*" in bindings:
+            return frozenset()
+        return frozenset(
+            name
+            for statement in parsed.tree.body
+            if isinstance(statement, ast.ImportFrom) and statement.level and statement.module
+            for alias in statement.names
+            if statement.module.split(".")[0] != (name := alias.asname or alias.name)
+            and bindings.get(name) == [alias]
+        )
+
+    def package_shadows(importer, level, name):
+        package = posixpath.normpath(posixpath.join(posixpath.dirname(importer), *([".."] * (level - 1))))
+        parts = package.split("/")
+        if package != "." and not all(part.isidentifier() for part in parts):
+            return False
+        path = posixpath.normpath(posixpath.join(package, "__init__.py"))
+        return name in package_exports(path)
 
     def calls(target, term, source):
         """Lines of the head `target` that call `term` from `source`, computed once per file and name."""
         if (target, term, source) not in callers:
             parsed = blobs.parsed(target)[1]
-            callers[target, term, source] = (call_lines(parsed, term, source), parsed)
+            callers[target, term, source] = (call_lines(parsed, term, source, package_shadows=package_shadows), parsed)
         return callers[target, term, source]
 
     def shadowed(target, source):
