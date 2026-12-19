@@ -224,11 +224,18 @@ def summary(result):
              f"{result['since']}, {result['commits_read']} of at most {result['max_commits']} commits read)"]
     if result.get("truncated"):
         lines.append("The commit limit was reached, so older commits in the window were not read.")
-    rows = [f"{shown(a['path'])} — {a['kind']}: {a['detail']}" for a in result["advisories"]]
-    rows.extend(f"{shown(path)} — not screened (over the path limit or not a diff path)" for path in result["unscreened"])
-    if not rows:
+    advisories = result["advisories"]
+    unscreened = result["unscreened"]
+    if not advisories and not unscreened:
         return lines + ["No history signals for the selected files."]
-    lines.extend(f"- {fence(row, 500)}" for row in rows[:SUMMARY_ROWS])
-    if len(rows) > SUMMARY_ROWS:
-        lines.append(f"{len(rows) - SUMMARY_ROWS} additional history signal entries omitted from this comment.")
+    shown_advisories = advisories[:SUMMARY_ROWS]
+    shown_unscreened = unscreened[:SUMMARY_ROWS - len(shown_advisories)]
+    rows = [f"{shown(a['path'])} — {a['kind']}: {a['detail']}" for a in shown_advisories]
+    rows.extend(f"{shown(path)} — not screened (over the path limit or not a diff path)" for path in shown_unscreened)
+    lines.extend(f"- {fence(row, 500)}" for row in rows)
+    omitted = len(advisories) + len(unscreened) - SUMMARY_ROWS
+    if omitted > 0:
+        hidden_unscreened = len(unscreened) - len(shown_unscreened)
+        suffix = f" ({hidden_unscreened} unscreened)" if hidden_unscreened else ""
+        lines.append(f"{omitted} additional history signal entries omitted from this comment{suffix}.")
     return lines
