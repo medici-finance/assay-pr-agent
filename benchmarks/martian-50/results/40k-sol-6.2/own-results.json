@@ -1,0 +1,88 @@
+{
+ "tool": "assay-regular-gpt-6-2-sol",
+ "judge": {
+  "provider": "claude",
+  "model": "claude-sonnet-5-5",
+  "frozen": false
+ },
+ "export_digests": {
+  "data_sha256": "b3910b6380fec6d9db63d5deb953ec0dea6f770bbc7e266b7d7280556936725d",
+  "reviews_sha256": "545ac93f6cdf6e1496a35b5191ddc04ac36bdfe39d18a0cbebae41745ce9f3fe"
+ },
+ "evaluations_sha256": "364eca07990e948e21d19513800e336846cb6d5ac0f24fd07937a8adc72a8dbd",
+ "cases": 50,
+ "unjudged": 0,
+ "with_judge_errors": [],
+ "profiles": {
+  "strict": {
+   "precision": 0.31976744186046513,
+   "recall": 0.39568345323741005,
+   "f1": 0.3536977491961415,
+   "fbeta": 0.3536977491961415,
+   "tp": 55,
+   "fp": 117,
+   "fn": 84,
+   "prs": 50
+  },
+  "core": {
+   "precision": 0.3389830508474576,
+   "recall": 0.379746835443038,
+   "f1": 0.35820895522388063,
+   "fbeta": 0.35820895522388063,
+   "tp": 60,
+   "fp": 117,
+   "fn": 98,
+   "prs": 50
+  },
+  "all": {
+   "precision": 0.35714285714285715,
+   "recall": 0.37572254335260113,
+   "f1": 0.36619718309859156,
+   "fbeta": 0.36619718309859156,
+   "tp": 65,
+   "fp": 117,
+   "fn": 108,
+   "prs": 50
+  }
+ },
+ "overlap_checked": true,
+ "overlap_free_cases": 50,
+ "overlap_free": {
+  "cases": 50,
+  "unjudged": 0,
+  "with_judge_errors": [],
+  "profiles": {
+   "strict": {
+    "precision": 0.31976744186046513,
+    "recall": 0.39568345323741005,
+    "f1": 0.3536977491961415,
+    "fbeta": 0.3536977491961415,
+    "tp": 55,
+    "fp": 117,
+    "fn": 84,
+    "prs": 50
+   },
+   "core": {
+    "precision": 0.3389830508474576,
+    "recall": 0.379746835443038,
+    "f1": 0.35820895522388063,
+    "fbeta": 0.35820895522388063,
+    "tp": 60,
+    "fp": 117,
+    "fn": 98,
+    "prs": 50
+   },
+   "all": {
+    "precision": 0.35714285714285715,
+    "recall": 0.37572254335260113,
+    "f1": 0.36619718309859156,
+    "fbeta": 0.36619718309859156,
+    "tp": 65,
+    "fp": 117,
+    "fn": 108,
+    "prs": 50
+   }
+  }
+ },
+ "report_generation": "d11297279102d37604e09fb16d18b138b895d0cc28aaf188065ea5f4595e8338"
+}
