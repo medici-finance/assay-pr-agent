@@ -181,6 +181,33 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
         # A line of the quote too short to be looked for is a line of the file. It may be the quoted one,
         # left as it was beside a change to the rest of the quote, so nothing says the quote is gone.
         return "ambiguous"
+    if path.endswith(".js") and "/*" in content:
+        try:
+            from .repo_index import parser
+
+            source = content.encode("utf-8")
+            root = parser("javascript").parse(source).root_node
+        except Exception:
+            return "ambiguous"
+        if root.has_error:
+            return "ambiguous"
+
+        masked = bytearray(source)
+        pending = [root]
+        while pending:
+            node = pending.pop()
+            if node.type == "comment":
+                start, end = node.start_byte, node.end_byte
+                masked[start:end] = bytes(byte if byte in (10, 13) else 32 for byte in source[start:end])
+            else:
+                pending.extend(node.named_children)
+
+        lines = file_lines(masked.decode("utf-8"))
+        text = flat(lines)
+        if contains({}, wanted, prepared=text) or any(contains({}, [line], prepared=text) for line in code):
+            return "unchanged"
+        if any("".join(code_of(row).split()) in short for row in lines.values()):
+            return "ambiguous"
     return "fixed"
 
 
