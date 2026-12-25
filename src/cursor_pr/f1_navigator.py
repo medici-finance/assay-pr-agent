@@ -33,6 +33,9 @@ PENDING_RECEIPTS = 16
 PAGE_LINES = 50
 JSON_PAGE_LINES = 100
 MAX_PAGE_LINES = 400
+# Bytes the rows of one --compact answer hold. Claude Code limits a tool result, by default to about 25,000 tokens, and
+# the model would not see the rest. A page that would be larger ends early and says where it continues.
+COMPACT_PAGE_BYTES = 32_000
 # Receipts counted for one pass. The server writes no more, and the parent reads no more, nor more than
 # a few lines for each or longer lines than a receipt needs, so the replay's input stays bounded.
 MAX_RECEIPTS = 10_000
@@ -174,6 +177,7 @@ class Navigator:
         self.cursor_key = None
         self.next_row = None
         self.cursor_started = 0
+        self.page_bytes = float("inf")  # What one answer may hold; serve sets it for numbered lines.
         self.env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": scratch,
                     "XDG_CONFIG_HOME": scratch, "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
@@ -522,12 +526,15 @@ class Navigator:
             self.cursor_key = key
             self.cursor_started = time.monotonic()
             self.cursor = self.line_rows(name, path, tree, column)
-        rows = []
+        rows, size = [], 0
         try:
             if self.next_row is None:
                 self.next_row = next(self.cursor, None)
             while self.next_row and self.next_row["line"] < first + limit:
                 if self.next_row["line"] >= first:
+                    size += len(numbered(name, self.next_row).encode()) + 1 if self.page_bytes < float("inf") else 0
+                    if rows and size > self.page_bytes:
+                        break
                     rows.append(self.next_row)
                 self.next_row = next(self.cursor, None)
         except BaseException:
@@ -549,7 +556,7 @@ class Navigator:
                "--text","--full-name","-n","--column","-z","-F","-e",args["query"],tree,"--"]
         if "path" in args:
             cmd.append(args["path"])
-        matches = []
+        matches, size = [], 0
         seen = 0
         more = None
         with self.stream(cmd, accepted=(0,1)) as reader:
@@ -574,9 +581,13 @@ class Navigator:
                         context_from += 1
                     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     text = decoder.decode(snippet, final=context_from - 1 + len(snippet) >= hit[1])
-                    matches.append({"path":self.shown(os.fsdecode(p[0][len(tree)+1:])), "line":int(line[0]),
-                                    "column":int(col[0]), "text_from_column":context_from,
-                                    "text":text})
+                    match = {"path":self.shown(os.fsdecode(p[0][len(tree)+1:])), "line":int(line[0]),
+                             "column":int(col[0]), "text_from_column":context_from, "text":text}
+                    size += len(plain_json(match).encode()) + 1
+                    if matches and size > self.page_bytes:
+                        more = seen
+                        break
+                    matches.append(match)
                 seen += 1
         return {"revision":tree, "matches":matches, "next_offset":more}
 
@@ -586,35 +597,46 @@ class Navigator:
             args = dict(args, path=self.real(args["path"]))
         if name == "list_changed":
             start, limit = args.get("offset",0), args.get("limit",40)
-            paths = self.paths[start:start+limit]
-            return {"revisions":self.trees, "total":len(self.changes),
-                    "changes":[{"path":self.shown(p),"status":self.changes[p]} for p in paths],
-                    "next_offset":start+len(paths) if start+len(paths) < len(self.changes) else None}
+            changes, size = [], 0
+            for path in self.paths[start:start+limit]:
+                change = {"path":self.shown(path),"status":self.changes[path]}
+                size += len(plain_json(change).encode()) + 1
+                if changes and size > self.page_bytes:
+                    break
+                changes.append(change)
+            return {"revisions":self.trees, "total":len(self.changes), "changes":changes,
+                    "next_offset":start+len(changes) if start+len(changes) < len(self.changes) else None}
         if name == "search":
             return self.search(args)
         return self.lines(name,args)
+
+
+def plain_json(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def numbered(name, row):
+    """One row of a file or a diff as the line of a compact page."""
+    number = str(row["line"])
+    if name == "diff":
+        number += f"|{row.get('base_line', '')}|{row.get('head_line', '')}"
+    more = f" [next_column {row['next_column']}]" if "next_column" in row else ""
+    # A bare carriage return or another line separator would start a line without a number.
+    return f"{number}: " + "".join(char if char == "\t" or char.isprintable() else repr(char)[1:-1]
+                                   for char in row["text"]) + more
 
 
 def compact(name, value):
     """A page as numbered lines rather than one JSON object a line: the same facts in about half the tokens.
     Every source line starts with its own number, so text in it cannot pass for another line or a field."""
     if name in ("read", "diff"):
-        rows = []
-        for row in value["rows"]:
-            if name == "read":
-                number = str(row["line"])
-            else:
-                number = f"{row['line']}|{row.get('base_line', '')}|{row.get('head_line', '')}"
-            more = f" [next_column {row['next_column']}]" if "next_column" in row else ""
-            # A bare carriage return or another line separator would start a line without a number.
-            rows.append(f"{number}: " + "".join(char if char == "\t" or char.isprintable() else repr(char)[1:-1]
-                                               for char in row["text"]) + more)
+        rows = [numbered(name, row) for row in value["rows"]]
         head = f"{json.dumps(value['path'])} at {value['tree']}"
         if name == "diff":
             head += " (patch line|base line|head line: text)"
         end = value["next_start_line"]
         return "\n".join([head, *rows, "end of file" if end is None else f"continues at start_line {end}"])
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    return plain_json(value)
 
 
 def compact_answer(name, answer: dict):
@@ -790,6 +812,8 @@ def serve(nav, requests, output, diff_log, compact_pages=False):
     # outside any tool call. Each record starts on a fresh line, so one cut short by a stopped server
     # cannot swallow the next. At most MAX_RECEIPTS are written, so the log stays bounded.
     written = 0
+    if compact_pages:
+        nav.page_bytes = COMPACT_PAGE_BYTES
     for line in requests:
         try:
             message = json.loads(line)

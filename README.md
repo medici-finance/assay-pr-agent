@@ -742,8 +742,9 @@ sign-in profile's environment, no built-in tools, no skills, no other MCP server
 project or local settings (`--setting-sources ""`), so no hook, plugin or `CLAUDE.md` file is loaded. The other
 reviews use `--safe-mode` for this, which would also turn off the navigator. A call that did not start with exactly
 the navigator's tools is refused, whatever it answered. The title, the description and the diff are marked as data in
-the prompt and cannot close the block they are in. Each pass also receives the target commit's repository review
-guidance, as above.
+the prompt and cannot close the block they are in. The checking pass gets the findings between two lines with a key
+that is new for each call, under ids that cannot be guessed, so text in the change cannot pass for one of them. Each
+pass also receives the target commit's repository review guidance, as above.
 
 Lock files, minified files, source maps, SVG images, snapshots, notebooks, binary files and everything under `dist`,
 `vendor` or `node_modules` are listed but not reviewed. The comment names them as outside review coverage, and they do

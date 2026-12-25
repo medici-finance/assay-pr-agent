@@ -1506,6 +1506,57 @@ class F1Tests(unittest.TestCase):
             self.assertEqual([bool(json.loads(line)["result"].get("isError")) for line in done.stdout.splitlines()],
                              [False, True])
 
+    def test_a_compact_page_keeps_to_its_bytes_and_continues(self):
+        """A page the CLI would not pass on ends early. The receipts say what it held, so the coverage stays exact."""
+        self.git("checkout", "--", "x.py")
+        wide = "".join(f"{number} " + "\u2028" * 200 + "\n" for number in range(120))
+        for number in range(100):
+            (self.repo / f"{number:03}{'n' * 200}.py").write_text(wide if number == 0 else "needle " + "z" * 700 + "\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "wide")
+        name = "000" + "n" * 200 + ".py"
+
+        def ask(tool, **arguments):
+            return json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": tool, "arguments": arguments}}).encode() + b"\n"
+
+        def pages(nav, log, tool, position, **arguments):
+            texts, start = [], None
+            while True:
+                out = io.StringIO()
+                f1_navigator.serve(nav, [ask(tool, **arguments, **({} if start is None else {position: start}))], out, log, True)
+                texts.append(json.loads(out.getvalue())["result"]["content"][0]["text"])
+                self.assertLessEqual(len(texts[-1].encode()), f1_navigator.COMPACT_PAGE_BYTES + 1000)
+                if position == "start_line":
+                    last = texts[-1].splitlines()[-1]
+                    if last == "end of file":
+                        return texts
+                    start = int(last.removeprefix("continues at start_line "))
+                else:
+                    start = json.loads(texts[-1])["next_offset"]
+                    if start is None:
+                        return texts
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"), self.tmp.name)) as nav:
+            log = self.root / "log"
+            read = pages(nav, log, "read", "start_line", path=name, limit=400)
+            self.assertGreater(len(read), 2)
+            self.assertEqual([line.split(":")[0] for text in read for line in text.splitlines()[1:-1]],
+                             [str(number) for number in range(1, 121)])
+            found = pages(nav, log, "search", "offset", query="needle", limit=100)
+            self.assertGreater(len(found), 1)
+            self.assertEqual(len({row["path"] for text in found for row in json.loads(text)["matches"]}), 99)
+            with patch.object(f1_navigator, "COMPACT_PAGE_BYTES", 5000):
+                listed = pages(nav, log, "list_changed", "offset", limit=100)
+            self.assertGreater(len(listed), 2)
+            self.assertEqual([row["path"] for text in listed for row in json.loads(text)["changes"]], list(nav.paths))
+            # Until its last page is read the diff does not count as opened. JSON pages keep their size.
+            f1_navigator.serve(nav, [ask("diff", path=name, limit=400)], io.StringIO(), log, True)
+            self.assertEqual(f1_navigator.coverage(nav, f1_navigator.receipts(log.read_text()))[0], set())
+            pages(nav, log, "diff", "start_line", path=name, limit=400)
+            self.assertEqual(f1_navigator.coverage(nav, f1_navigator.receipts(log.read_text()))[0], {name})
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"), self.tmp.name)) as nav:
+            self.assertEqual(len(nav.call("read", {"path": name, "limit": 100})["rows"]), 100)
+
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")
         self.assertEqual(field["default"], "0")
