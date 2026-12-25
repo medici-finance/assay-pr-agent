@@ -1490,6 +1490,11 @@ class F1Tests(unittest.TestCase):
         self.assertIn("6|1|: -old", diff.splitlines())
         self.assertIn("8||2: +end of file", diff.splitlines())
         self.assertEqual(json.loads(changed)["total"], 1)
+        # The server takes the flag from its command line.
+        done = subprocess.run([sys.executable, "-I", f1_navigator.__file__, "--repo", str(self.repo), "--base", self.base,
+                               "--head", self.git("rev-parse", "HEAD"), "--compact"],
+                              input=requests[1], capture_output=True, check=True)
+        self.assertEqual(json.loads(done.stdout)["result"]["content"][0]["text"], read)
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

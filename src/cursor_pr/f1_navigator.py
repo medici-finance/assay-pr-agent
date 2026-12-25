@@ -616,6 +616,11 @@ def compact(name, value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
+def compact_answer(name, answer: dict):
+    for part in answer["content"]:
+        part["text"] = compact(name, json.loads(part["text"]))
+
+
 def reply(navigator, msg):
     if not isinstance(msg,dict) or msg.get("jsonrpc") != "2.0":
         return {"jsonrpc":"2.0","id":None,"error":{"code":-32600,"message":"Invalid request"}}
@@ -810,9 +815,9 @@ def serve(nav, requests, output, diff_log, compact_pages=False):
                                          and row["text"].startswith("+")]}
                     with open(diff_log, "a", encoding="utf-8") as log:
                         log.write("\n" + json.dumps(receipt) + "\n")
-        if compact_pages and (value := result.get("result", {})).get("isError") is False:
-            for part in value["content"]:
-                part["text"] = compact(message["params"]["name"], json.loads(part["text"]))
+        answer = result.get("result")
+        if compact_pages and isinstance(answer, dict) and answer.get("isError") is False:
+            compact_answer(message["params"]["name"], answer)
         print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
         if receipt is not None:
             with open(diff_log, "a", encoding="utf-8") as log:
