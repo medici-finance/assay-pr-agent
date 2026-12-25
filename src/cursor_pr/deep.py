@@ -109,6 +109,7 @@ UNREVIEWED = "lock, generated, minified or binary file"
 CHECKED_TOGETHER = 25
 PARALLEL = 6
 ATTEMPTS = 2
+REFUSALS = 2  # As often a sign-in or a quota refuses a model before no more calls are made with it.
 LONG_CALL_SECONDS = 1800  # One call of the defect or the reliance pass, which think longest.
 CALL_SECONDS = 900  # One call of the other passes.
 # All calls of one review end within this time, which the poller's deadline allows for (f1.deadline). The checking
@@ -126,7 +127,8 @@ ANSWER_BYTES = 1024 * 1024
 # How long the CLI waits for the navigator to start and for one of its answers, in milliseconds: as long as Codex does.
 # Its own limit for the start is 30 seconds, after which it goes on without the navigator.
 SERVER_LIMITS = {"MCP_TIMEOUT": "45000", "MCP_TOOL_TIMEOUT": "300000"}
-PATHS_SHOWN = 400
+PATHS_SHOWN = 400  # Changed files named in each prompt, in at most this many characters.
+PATHS_CHARS = 40_000
 # What the comment lists first: at most this many findings, each worth posting. The others follow in its
 # "More findings" section and the follow-up comments.
 LISTED_FINDINGS = 10
@@ -196,17 +198,22 @@ class Parts:
     unread: set = field(default_factory=set)  # Those of them that were meant to be read.
 
 
+def heading(name, status):
+    """The line above a file's diff."""
+    return f"=== {f1_navigator.spelled(name)} ({status})\n"
+
+
 def pieces(hunk, limit):
     """A hunk in pieces of at most limit characters, cut between lines: the rest of a cut line would start a piece
-    without its number. Each piece after the first repeats the hunk's header."""
+    without its number. Each piece after the first repeats the hunk's header. They are made one at a time."""
     header = re.search(r"(?m)^@@.*", hunk)
-    found, start, again = [], "", header[0].rstrip() + " (continued)\n" if header else ""
-    while len(start) + len(hunk) > limit:
+    start, at, again = "", 0, header[0].rstrip() + " (continued)\n" if header else ""
+    while len(start) + len(hunk) - at > limit:
         room = max(limit - len(start), 1)
-        end = hunk.rfind("\n", 0, room) + 1 or room
-        found.append(start + hunk[:end])
-        hunk, start = hunk[end:], again
-    return [*found, start + hunk]
+        end = hunk.rfind("\n", at, at + room) + 1 or at + room
+        yield start + hunk[at:end]
+        at, start = end, again
+    yield start + hunk[at:]
 
 
 def split(navigator, cap=PART_TOKENS):
@@ -240,7 +247,7 @@ def split(navigator, cap=PART_TOKENS):
             result.left_out[path] = f"only the first {MAX_DIFF_ROWS} lines of its diff were read"
             result.unread.add(path)
         name, status, text = navigator.shown(path), navigator.changes[path], render(rows, whole)
-        weight = max(len(text) / 4, 1)
+        weight = len(heading(name, status) + text) / 4
         if current and size + weight > cap:
             parts.append(current)
             current, size = [], 0
@@ -249,12 +256,13 @@ def split(navigator, cap=PART_TOKENS):
             before, *hunks = re.split(r"(?m)^(?=@@)", text)
             hunks[:1] = [before + "".join(hunks[:1])]  # What precedes the first hunk, such as a mode, goes with it.
             held = ""
-            for hunk in hunks:
-                for piece in pieces(hunk, int(cap * 4)):
-                    if held and len(held) + len(piece) > cap * 4:
-                        parts.append([(path, name, status, held)])
-                        held = ""
-                    held += piece
+            for piece in (piece for hunk in hunks for piece in pieces(hunk, int(cap * 4))):
+                if held and len(held) + len(piece) > cap * 4:
+                    parts.append([(path, name, status, held)])
+                    held = ""
+                    if len(parts) > MOST_PARTS:  # The rest would be left out too.
+                        break
+                held += piece
             if held:
                 current.append((path, name, status, held))
                 size += len(held) / 4
@@ -277,10 +285,17 @@ def added_lines(part):
 
 
 def part_prompt(navigator, change, parts, index, lens):
-    files = "\n".join(f"{navigator.changes[path]} {f1_navigator.spelled(navigator.shown(path))}" for path in navigator.paths[:PATHS_SHOWN])
-    if (left := len(navigator.paths) - PATHS_SHOWN) > 0:
-        files += f"\n({left} more changed files are not shown here. list_changed has them all.)"
-    diff = "\n\n".join(f"=== {f1_navigator.spelled(name)} ({status})\n{text}" for _, name, status, text in parts[index])
+    rows, room = [], PATHS_CHARS
+    for path in navigator.paths[:PATHS_SHOWN]:
+        row = f"{navigator.changes[path]} {f1_navigator.spelled(navigator.shown(path))}\n"
+        if (room := room - len(row)) < 0:
+            break
+        rows.append(row)
+    files = "".join(rows)
+    if left := len(navigator.paths) - len(rows):
+        files += f"({left} more changed files are not shown here. list_changed has them all.)\n"
+    diff = "\n\n".join(heading(name, status) + text for _, name, status, text in parts[index])
+    key = secrets.token_hex(8)  # Nobody who wrote the change can know it, so no line of the diff can end the block.
     note = "" if len(parts) == 1 else (
         f"\nThis is part {index + 1} of {len(parts)} of the change. Report on the files shown in this part; read the "
         "others when a finding depends on them.")
@@ -293,12 +308,11 @@ Title: {quoted(change.title).replace(chr(10), " ")}
 </pull_request>
 
 All changed files:
-{files}
-{note}
-The diff, with head line numbers at the left (removed lines have none):
-<diff>
+{files}{note}
+The diff, with head line numbers at the left (removed lines have none). It is everything between the two lines with the key {key}:
+<diff {key}>
 {diff}
-</diff>'''
+</diff {key}>'''
 
 
 def check_prompt(change, findings):
@@ -441,14 +455,15 @@ def run_jobs(args, jobs, scratch, env, until, before_call):
     """Make every job's call, at most PARALLEL at once, and a failed one once more. Everything but the call itself
     runs in this thread: the check before each call and the report. Whatever ends this function
     early, a refused check or a stop signal, also ends the calls that are still running."""
-    waiting, running, refused = deque(jobs), {}, set()
+    waiting, running = deque(jobs), {}
+    refusals = dict.fromkeys((job.row["model"] for job in jobs), 0)  # In a row, with no answer in between.
     read_fd, life = os.pipe()
     pool = ThreadPoolExecutor(PARALLEL)
     try:
         while waiting or running:
             while waiting and len(running) < PARALLEL:
                 job = waiting.popleft()
-                if job.row["model"] in refused:
+                if refusals[job.row["model"]] >= REFUSALS:
                     if not job.attempts:
                         job.row.update(state="failed", reason=REFUSED)
                     continue
@@ -465,15 +480,12 @@ def run_jobs(args, jobs, scratch, env, until, before_call):
             for ended in wait(running, return_when=FIRST_COMPLETED).done:
                 job = running.pop(ended)
                 if settle(args, job, ended):
+                    refusals[job.row["model"]] = 0
                     continue
-                again = job.attempts < ATTEMPTS
-                if failures.classify(job.failure)[0] in (failures.PROVIDER_AUTH, failures.PROVIDER_QUOTA):
-                    if again:
-                        waiting.appendleft(job)
-                    else:  # The account is refused this model, and not only this call.
-                        refused.add(job.row["model"])
-                elif again:
-                    waiting.append(job)
+                refused = failures.classify(job.failure)[0] in (failures.PROVIDER_AUTH, failures.PROVIDER_QUOTA)
+                refusals[job.row["model"]] += refused
+                if job.attempts < ATTEMPTS:
+                    waiting.appendleft(job) if refused else waiting.append(job)
     finally:
         os.close(life)
         pool.shutdown(cancel_futures=True)
@@ -504,11 +516,13 @@ def settle(args, job, ended):
 
 
 def has_lines(navigator, path):
-    """Whether the frozen head has a line of this path to cite."""
+    """Whether the frozen head has a line of this path to cite. None when Git could not tell."""
     try:
         return bool(navigator.call("read", {"path": navigator.shown(path), "limit": 1})["rows"])
-    except (ValueError, OSError, subprocess.SubprocessError):
+    except f1_navigator.InputError:
         return False
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
 
 
 def is_file(navigator, path):
@@ -551,8 +565,9 @@ def accepted(items, navigator, budget, title):
             kept["path"] = navigator.shown(path)
         except ValueError:
             path = None
-        if reason == f1.UNUSABLE_ANCHOR and path in navigator.changes and (line == 0 or not has_lines(navigator, path)):
-            findings.append(dict(kept, line=0, end_line=0, anchored=False))
+        if reason == f1.UNUSABLE_ANCHOR and path in navigator.changes and (line == 0 or not (lines := has_lines(navigator, path))):
+            findings.append(dict(kept, line=0, end_line=0, anchored=False,
+                                 **({"untied": f1.SHAPE_UNAVAILABLE} if line and lines is None else {})))
         elif reason == f1.UNUSABLE_ANCHOR and line == 0 and path is not None and is_file(navigator, path):
             # The whole of a file the change does not touch, such as a changelog it should have.
             findings.append(dict(kept, line=0, end_line=0, anchored=False, untied=f1.NOT_TIED, outside_change=True,
@@ -572,31 +587,29 @@ def accepted(items, navigator, budget, title):
 
 
 def verdicts_of(job):
-    """The usable verdicts of a checking pass, by finding id: whole ones, with a reason. It can name only a finding it
-    was shown as the better one."""
+    """The usable verdicts of a checking pass, by finding id: whole ones, with a reason. A duplicate has to name another
+    finding that the pass was shown."""
     known, found = {number for number, _ in job.subject}, {}
     for item in job.answer.items if job.answer else ():
         if (isinstance(item, dict) and type(item.get("id")) is int and item["id"] in known
                 and item.get("verdict") in ("confirmed", "plausible", "wrong", "duplicate")
                 and item.get("severity") in LEVEL["enum"] and type(item.get("value")) is int and 0 <= item["value"] <= 100
                 and isinstance(item.get("why"), str) and item["why"].strip()):
-            other = item.get("duplicate_of")
-            found.setdefault(item["id"], dict(item, duplicate_of=other if type(other) is int and other in known else None))
+            other = item.get("duplicate_of") if item["verdict"] == "duplicate" else None
+            if item["verdict"] != "duplicate" or type(other) is int and other in known and other != item["id"]:
+                found.setdefault(item["id"], dict(item, duplicate_of=other))
     return found
 
 
 def survivor(number, verdicts):
     """The finding that stands for a duplicate: the one its chain of duplicates ends in, which can itself be judged
-    wrong. A duplicate that names no other finding stands for itself, and the first of a circle for all of it."""
+    wrong. The first of a circle stands for all of it."""
     chain = []
     while verdicts.get(number, {}).get("verdict") == "duplicate":
         if number in chain:
             return min(chain[chain.index(number):])
         chain.append(number)
-        target = verdicts[number].get("duplicate_of")
-        if target is None:
-            return number
-        number = target
+        number = verdicts[number]["duplicate_of"]
     return number
 
 
