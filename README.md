@@ -733,7 +733,8 @@ on `claude-opus-5-6`, and an **upkeep** pass, which looks for missing tests, sta
 like, on `claude-sonnet-5-6`. A **checking** pass on `claude-opus-5-6` then takes up to 25 findings at a time and
 tries to prove each one wrong. It calls a finding confirmed, plausible, wrong or a duplicate, corrects its severity
 and gives it a value from 0 to 100. The model setting (`REVIEW_MODEL` or `--model`) replaces the model of the defect
-and checking passes. The upkeep pass keeps its own.
+and checking passes. The upkeep pass keeps its own. The defect pass runs with `xhigh` effort, the other two with
+`high`.
 
 Every pass has the same read-only Git navigator as its only tools. Claude starts in an empty directory with the
 sign-in profile's environment, no built-in tools, no skills, no other MCP server, no saved session, and no user,
@@ -758,10 +759,11 @@ each of high severity or with a value of at least 50, ordered by severity and th
 **More findings** and in follow-up comments, as in other reviews, and the JSON report holds all of them. When the
 checking pass fails, its findings are marked unverified and the review is partial.
 
-At most six calls run at once. One call can take 15 minutes and is tried once more when it fails. All calls together
-keep to two hours, of which the last 30 minutes are for the checking pass: a defect or upkeep call that has not
-started after 90 minutes counts as failed. The report has one row for each call with its model and token usage.
-`--estimate` counts the prompts of the defect and upkeep passes; the checking pass depends on what they find.
+At most six calls run at once. A defect call can take 30 minutes and any other 15, and each is tried once more when it
+fails. All calls together keep to two hours, of which the last 30 minutes are for the checking pass: a defect or
+upkeep call that has not started after 90 minutes counts as failed. The report has one row for each call with its
+model and token usage. `--estimate` counts the prompts of the defect and upkeep passes; the checking pass depends on
+what they find.
 
 ### Repository review guidance
 

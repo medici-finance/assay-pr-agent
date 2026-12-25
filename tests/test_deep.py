@@ -295,6 +295,8 @@ class DeepTests(unittest.TestCase):
             self.assertFalse([part for part in argv if "+new" in part or "<diff>" in part])
         self.assertEqual({row["name"]: row["argv"][row["argv"].index("--model") + 1] for row in calls},
                          {"defect": "claude-opus-5-6", "upkeep": "claude-sonnet-5-6", "check": "claude-opus-5-6"})
+        self.assertEqual({row["name"]: row["argv"][row["argv"].index("--effort") + 1] for row in calls},
+                         {"defect": "xhigh", "upkeep": "high", "check": "high"})
         self.assertEqual(calls[1]["argv"][calls[1]["argv"].index("--system-prompt") + 1], deep.SYSTEM)
 
     def test_the_model_setting_replaces_the_defect_and_checking_model(self):
@@ -552,16 +554,19 @@ class DeepTests(unittest.TestCase):
         # All calls together keep to the time the poller allows.
         self.assertLess(deep.REVIEW_SECONDS + 2 * supervise.GRACE_SECONDS + 10, f1.deadline())
         self.assertLess(deep.CALL_SECONDS, deep.CHECK_SECONDS)
+        self.assertLess(deep.ATTEMPTS * deep.DEFECT_SECONDS, deep.REVIEW_SECONDS - deep.CHECK_SECONDS)
 
     def test_a_call_past_its_own_time_is_ended(self):
         self.plan(sleep=30)
         started = time.monotonic()
-        with patch.object(deep, "CALL_SECONDS", 1), patch.object(deep, "ATTEMPTS", 1):
+        with (patch.object(deep, "DEFECT_SECONDS", 2), patch.object(deep, "CALL_SECONDS", 1),
+              patch.object(deep, "ATTEMPTS", 1)):
             report = self.call()[1]
         self.assertLess(time.monotonic() - started, 20)
         self.assertEqual((report["state"], report["model_invocations"]), ("model-unavailable", 2))
         self.assertEqual(report["missing_usage_passes"], ["defect", "upkeep"])
-        self.assertEqual({row["reason"] for row in report["passes"]}, {"Claude exceeded the 1-second limit"})
+        self.assertEqual([row["reason"] for row in report["passes"]],
+                         ["Claude exceeded the 2-second limit", "Claude exceeded the 1-second limit"])
         self.assertIn(failures.PLAIN[failures.PROVIDER_TIMEOUT], self.comment(report)[0])
 
     def run_directly(self, before_call, **files):
