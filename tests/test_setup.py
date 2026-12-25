@@ -35,14 +35,14 @@ class InteractiveSetupTests(unittest.TestCase):
         for backend in ("codex", "claude", "cursor"):
             with self.subTest(backend=backend):
                 self.state = self.root / backend
-                self.configure(self.project("gitlab") + ["owner:13", "", "", "", "", backend, "", "", *(["y"] if backend == "codex" else []), "paste"],
+                self.configure(self.project("gitlab") + ["owner:13", "", "", "", "", backend, "", "", *(["y"] if backend != "cursor" else []), "paste"],
                                ["fixture-forge"])
                 config = json.loads((self.state/"setup/settings.json").read_text())
                 self.assertEqual(config["settings"]["REVIEW_AUTH_MODE"], "login")
                 self.assertEqual(config["settings"]["REVIEW_VISUAL_MAX_INPUT_TOKENS"], "12000")
                 self.assertEqual(set(config["secrets"]), {"REVIEW_GITLAB_TOKEN"})
-                self.assertEqual(config["settings"]["REVIEW_F1_ENABLED"], "1" if backend == "codex" else "0")
-                self.configure(["y", "", "", "", "", "", "", "", "", *([""] if backend == "codex" else []), "keep"])
+                self.assertEqual(config["settings"]["REVIEW_F1_ENABLED"], "0" if backend == "cursor" else "1")
+                self.configure(["y", "", "", "", "", "", "", "", "", *([""] if backend != "cursor" else []), "keep"])
                 edited = json.loads((self.state/"setup/settings.json").read_text())
                 if backend == "cursor":
                     self.assertNotEqual(config["settings"].pop("REVIEW_LOGIN_PROFILE"),

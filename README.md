@@ -32,7 +32,7 @@ A failed GitLab lookup is retried on the next poll, and a note that fails the lo
 Each review can make one inference invocation of the selected provider CLI, with a 120-second timeout and no retry or fallback. If the prompt exceeds the token limit, inference is skipped and the review returns `over-budget` (see [Cost and coverage](#cost-and-coverage)). Direct Cursor runs can perform a separate account check before estimating the prompt. The answer must be one successful result of at most 32,768 characters with at most the configured number of findings for the tier: twelve by default on regular, six on mid and max. Tools are disabled per provider:
 
 - **Cursor** — `cursor-agent -p --mode=ask` in a temporary workspace holding a written `.cursor/cli.json` with an empty allow list and a deny list for shell, file read, file write, web fetch and MCP tools.
-- **Claude Code** — `claude -p --tools "" --strict-mcp-config --max-turns 1 --no-session-persistence`.
+- **Claude Code** — `claude -p --tools "" --strict-mcp-config --max-turns 1 --no-session-persistence`. The optional [Assay F1](#assay-f1) review also gives it the read-only Git navigator, and no other tool.
 - **Codex** — `codex exec --ephemeral --sandbox read-only`, with the shell tool, unified exec, multi-agent, apps and web search disabled and user configuration and rules ignored.
 
 The CLI receives an allow-listed environment: its own provider's key or sign-in profile and the path, locale, configuration, temporary, proxy and TLS settings. Forge credentials, CI secrets and other providers' keys are not in that environment, and no repository is present in its workspace.
@@ -119,7 +119,7 @@ If setup stops after creating a remote credential, select **create** again for t
 | `REVIEW_PROVIDER` | Command | Credential |
 |---|---|---|
 | `cursor` (default) | `cursor-agent -p --mode=ask` | Cursor CLI login or `CURSOR_API_KEY` |
-| `claude` | `claude -p` with tools disabled and one turn | Claude subscription login or `ANTHROPIC_API_KEY` |
+| `claude` | `claude -p` with tools disabled and one turn ([Assay F1](#assay-f1): read-only repository tools and many turns) | Claude subscription login or `ANTHROPIC_API_KEY` |
 | `codex` | `codex exec` in an ephemeral read-only session with shell and web search disabled | ChatGPT device login or `CODEX_API_KEY` |
 
 For new provider configurations the wizard defaults to CLI sign-in. Existing API-key configurations keep their current method. In the terminal the container runs `cursor-agent login`, `codex login --device-auth` or `claude auth login --claudeai`. Follow the CLI’s link in your own browser and enter the code where the provider directs you. Codex device login may need to be enabled by your workspace administrator. For Claude, sign in directly to the bundled Claude Code CLI with your own subscription. Configure your own forge requester IDs for this installation. Each person using subscription billing should use their own signed-in instance. The CLI handles the authorization code and stores its own session. [Codex authentication](https://developers.openai.com/codex/auth/) · [Claude authentication](https://code.claude.com/docs/en/authentication) · [Using Claude Code in other products](https://code.claude.com/docs/en/legal-and-compliance#can-customers-offer-claude-code-in-their-products)
@@ -685,12 +685,15 @@ The first prompt of a mid or max review can use up to 1.75 times the configured 
 
 ### Assay F1
 
-With the **Codex** provider and **login** authentication, choose **Yes** when the installer asks whether to enable
+With the **Codex** or **Claude** provider and **login** authentication, choose **Yes** when the installer asks whether to enable
 `/review-f1`. The default for new and existing installations is **No**. You can change it later in **Settings →
 Timing and limits → Enable /review-f1**, or set `REVIEW_F1_ENABLED=1` in the reviewer environment.
 
 Post `/review-f1` on a configured PR or MR. For a local checkout with the reviewer's subscription login configured,
-run `cursor-review --f1 --base main --head HEAD` with `REVIEW_PROVIDER=codex` and `REVIEW_AUTH_MODE=login`.
+run `cursor-review --f1 --base main --head HEAD` with `REVIEW_PROVIDER=codex` or `claude`, `REVIEW_AUTH_MODE=login`
+and `REVIEW_F1_ENABLED=1`. The two providers run different passes. The text below is about Codex;
+[Assay F1 with Claude](#assay-f1-with-claude) says what is different there.
+
 The reviewer uses the configured Codex model, defaulting to `gpt-6.2-sol`, with `xhigh` reasoning. General and
 Contracts independently read the diff and search base and head through a read-only Git navigator. The output combines
 their findings, validates cited ranges against the frozen head, and removes exact duplicates. Each finding must
@@ -720,6 +723,45 @@ input allowance precludes this mode because its input cannot be reserved in adva
 
 The report records each pass and its provider-reported input, cached input and output tokens. Its prompt estimate
 covers only the initial instructions and metadata. A partial result identifies missing passes or unopened diffs.
+
+#### Assay F1 with Claude
+
+With the Claude provider the diff itself goes into the prompts, with its head line numbers, in parts of about 20,000
+tokens. Files stay whole unless one is larger than a part and a half; it is then split between hunks, or between lines
+inside a very long one. For each part two passes run on their own: a **defect** pass, which looks for wrong behavior,
+on `claude-opus-5-6`, and an **upkeep** pass, which looks for missing tests, stale documentation, dead code and the
+like, on `claude-sonnet-5-6`. A **checking** pass on `claude-opus-5-6` then takes up to 25 findings at a time and
+tries to prove each one wrong. It calls a finding confirmed, plausible, wrong or a duplicate, corrects its severity
+and gives it a value from 0 to 100. The model setting (`REVIEW_MODEL` or `--model`) replaces the model of the defect
+and checking passes. The upkeep pass keeps its own.
+
+Every pass has the same read-only Git navigator as its only tools. Claude starts in an empty directory with the
+sign-in profile's environment, no built-in tools, no skills, no other MCP server, no saved session, and no user,
+project or local settings (`--setting-sources ""`), so no hook, plugin or `CLAUDE.md` file is loaded. The other
+reviews use `--safe-mode` for this, which would also turn off the navigator. A call that did not start with exactly
+the navigator's tools is refused, whatever it answered. The title, the description and the diff are marked as data in
+the prompt and cannot close the block they are in. Each pass also receives the target commit's repository review
+guidance, as above.
+
+Lock files, minified files, source maps, SVG images, snapshots, notebooks, binary files and everything under `dist`,
+`vendor` or `node_modules` are listed but not reviewed. The comment names them as outside review coverage, and they do
+not make the review partial. A change of nothing else ends as `empty`. A diff longer than 12,000 lines is cut there
+and does not count as opened, which makes the review partial, and a line longer than 600 characters (768 bytes) is cut
+there. A file counts as opened when its diff was in the prompts of a pass that completed. `left_out` in the JSON
+report says why a file was not read in full.
+
+Findings are checked against the frozen head as above, but one that does not touch a changed line, such as a caller
+the change missed or a document it made wrong, is kept: it is marked `outside the changed lines` and comes after the
+others. A finding about a whole file, or about a deleted one, has line 0. Wrong and duplicate findings are dropped;
+the `dropped` rows of the JSON report hold their text and the reason. The comment first lists at most 10 findings,
+each of high severity or with a value of at least 50, ordered by severity and then value. The others follow under
+**More findings** and in follow-up comments, as in other reviews, and the JSON report holds all of them. When the
+checking pass fails, its findings are marked unverified and the review is partial.
+
+At most six calls run at once. One call can take 15 minutes and is tried once more when it fails. All calls together
+keep to two hours, of which the last 30 minutes are for the checking pass: a defect or upkeep call that has not
+started after 90 minutes counts as failed. The report has one row for each call with its model and token usage.
+`--estimate` counts the prompts of the defect and upkeep passes; the checking pass depends on what they find.
 
 ### Repository review guidance
 
