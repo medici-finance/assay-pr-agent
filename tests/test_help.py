@@ -82,15 +82,15 @@ class HelpRequestTests(unittest.TestCase):
         self.assertEqual(ran, [(), ("help",)])
         self.assertEqual(Jobs(self.state).tier((self.gh.key, 3, 82)), "help")  # Survives a restart.
 
-    def child_argv(self, *request):
+    def child_argv(self, *request, tier="help", f1="0"):
         # What the poller starts for a /help, with every setting a review would pass on present.
         done = json.dumps({"state": "reviewed", "publication": "posted-or-already-present"}).encode()
         project = project_from(dict(self.settings, scanner_ci={"hadolint": {"producer": "lint.yml"}}))
         settings = {"REVIEW_MAX_INPUT_TOKENS": "4000", "REVIEW_VISUAL_MAX_INPUT_TOKENS": "9000", "REVIEW_MAX_FINDINGS": "2",
-                    "REVIEW_MODEL": "some-model"}
+                    "REVIEW_MODEL": "some-model", "REVIEW_F1_ENABLED": f1}
         with patch.dict(os.environ, settings), patch("cursor_pr.poll.supervised", return_value=done) as run, \
                 patch("cursor_pr.poll.history.interval", return_value=60):
-            self.assertEqual(run_review(project, 3, self.state, "help", *request), "reviewed")
+            self.assertEqual(run_review(project, 3, self.state, tier, *request), "reviewed")
         return run.call_args.args[0]
 
     def test_the_child_gets_the_help_flag_and_nothing_of_a_review(self):
@@ -162,6 +162,32 @@ class HelpRequestTests(unittest.TestCase):
             code, report, calls = self.answer(argv[:argv.index("--queue")], forge, CURSOR_REVIEW_POLLER_CHILD="0",
                                               REVIEW_LOGIN_PROFILE="work")
         self.assertEqual((code, [verb for verb, _ in calls]), (0, ["change", "comment"]))
+
+    def test_f1_where_it_is_off_is_answered_with_one_line_that_says_nothing_of_the_setup(self):
+        notes, jobs, ran = [self.note(82, "/review-f1"), self.note(83, "/review-f1", author=8)], Jobs(self.state), []
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.dict(os.environ, {"REVIEW_F1_ENABLED": "0"}):
+            cycle({self.gh.key: self.gh}, self.state, jobs, {self.gh.key: self.since},
+                  lambda project, number, state, *kind: ran.append(kind) or "failed")
+        self.assertEqual(ran, [("f1",)])  # Only the requester's own command.
+        argv = self.child_argv(tier="f1")
+        for option in ("--max-input-tokens", "--max-findings", "--model", "--qualgen-store", "--scanner-ci"):
+            self.assertNotIn(option, argv)
+        forge = dict(url=self.gh.change_url(3), state="open", headSha=HEAD, title="t")
+        code, report, calls = self.answer(argv, forge, REVIEW_FORGE_STATUS="1")
+        self.assertEqual((code, report["state"], report["forge_status"], report["model_invocations"]),
+                         (0, "reviewed", "skipped", 0))
+        self.assertEqual([verb for verb, _ in calls], ["change", "comment"])
+        body = "F1 is switched off.\n\n" + ATTRIBUTION + "\n"
+        self.assertEqual((calls[1][1]["Body"], calls[1][1]["Head"], calls[1][1]["AlreadyPosted"]), (body, HEAD, False))
+        self.assertTrue(self.answer(argv, forge)[2][1][1]["AlreadyPosted"])  # Once per head.
+        self.assertEqual(context.earlier_comments([dict(body="/review-f1"), dict(body=body), dict(body=body + "Why?")]),
+                         "## Comment 1\n" + body + "Why?")
+        # Where F1 is on, the command is a review as before.
+        argv = self.child_argv(tier="f1", f1="1")
+        self.assertIn("--f1", argv)
+        self.assertNotIn("--help-comment", argv)
 
     def test_help_on_a_closed_change_fails_and_posts_nothing(self):
         argv = self.child_argv()

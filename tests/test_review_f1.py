@@ -129,7 +129,7 @@ class F1Tests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         project = SimpleNamespace(provider="gitlab", requesters={1}, requester_policy="allowlist")
         note = dict(authorId=1, databaseId=2, body="/review-f1", createdAt=now.isoformat(), updatedAt=now.isoformat())
-        self.assertFalse(discovery.is_request(project, 1, note, now))
+        self.assertTrue(discovery.is_request(project, 1, note, now))  # Answered with one line where F1 is off.
         os.environ["REVIEW_F1_ENABLED"] = "1"
         self.assertTrue(discovery.is_request(project, 1, note, now))
         self.assertFalse(discovery.is_request(project, 1, dict(note, authorId=2), now))
