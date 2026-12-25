@@ -120,7 +120,7 @@ CHECK_SECONDS = 1800
 LEAST_SECONDS = 120
 MOST_PARTS = PARALLEL * (REVIEW_SECONDS - CHECK_SECONDS) // (len(LENSES) * LEAST_SECONDS)
 OUT_OF_TIME = "the review ran out of time"
-REFUSED = "not started: the provider refused the account in an earlier call"
+REFUSED = "not started: the provider refused this model to the account"
 TOO_LARGE = f"the change is larger than the {MOST_PARTS} parts one review reads"
 ANSWER_BYTES = 1024 * 1024
 # How long the CLI waits for the navigator to start and for one of its answers, in milliseconds: as long as Codex does.
@@ -441,13 +441,17 @@ def run_jobs(args, jobs, scratch, env, until, before_call):
     """Make every job's call, at most PARALLEL at once, and a failed one once more. Everything but the call itself
     runs in this thread: the check before each call and the report. Whatever ends this function
     early, a refused check or a stop signal, also ends the calls that are still running."""
-    waiting, running = deque(jobs), {}
+    waiting, running, refused = deque(jobs), {}, set()
     read_fd, life = os.pipe()
     pool = ThreadPoolExecutor(PARALLEL)
     try:
         while waiting or running:
             while waiting and len(running) < PARALLEL:
                 job = waiting.popleft()
+                if job.row["model"] in refused:
+                    if not job.attempts:
+                        job.row.update(state="failed", reason=REFUSED)
+                    continue
                 if until - time.monotonic() >= LEAST_SECONDS:
                     before_call()
                 left = until - time.monotonic()  # The check before the call can take a while itself.
@@ -462,15 +466,14 @@ def run_jobs(args, jobs, scratch, env, until, before_call):
                 job = running.pop(ended)
                 if settle(args, job, ended):
                     continue
-                # The account is refused, not the call: once its second attempt is too, no other would fare better.
-                refused = failures.classify(job.failure)[0] in (failures.PROVIDER_AUTH, failures.PROVIDER_QUOTA)
-                if job.attempts < ATTEMPTS:
-                    waiting.appendleft(job) if refused else waiting.append(job)
-                elif refused:
-                    for other in waiting:
-                        if not other.attempts:
-                            other.row.update(state="failed", reason=REFUSED)
-                    waiting.clear()
+                again = job.attempts < ATTEMPTS
+                if failures.classify(job.failure)[0] in (failures.PROVIDER_AUTH, failures.PROVIDER_QUOTA):
+                    if again:
+                        waiting.appendleft(job)
+                    else:  # The account is refused this model, and not only this call.
+                        refused.add(job.row["model"])
+                elif again:
+                    waiting.append(job)
     finally:
         os.close(life)
         pool.shutdown(cancel_futures=True)

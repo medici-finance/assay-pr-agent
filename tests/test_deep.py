@@ -814,9 +814,39 @@ class DeepTests(unittest.TestCase):
             unstarted = [row for row in rows if row["reason"] == deep.REFUSED]
             if category:
                 self.assertEqual(report["failure"]["category"], category)
-                self.assertEqual((len(unstarted), report["model_invocations"]), (len(rows) - 1, 2))
+                # Two calls for each of the two models show that it is refused.
+                self.assertEqual((len(unstarted), report["model_invocations"]), (len(rows) - 2, 4))
             else:
                 self.assertEqual((unstarted, report["model_invocations"]), ([], 2 * len(rows)))
+
+    def test_a_model_the_account_is_refused_does_not_stop_the_other(self):
+        text = "".join(f"line {number} of this file\n" for number in range(400))
+        self.commit(**{f"{name}.py": text for name in "abcdefgh"})
+        self.plan(fail={"upkeep": 99}, error="Sonnet usage limit reached")
+        with patch.object(deep.split, "__defaults__", (2500,)):
+            report = self.call()[1]
+        states = {name: {row["state"] for row in report["passes"] if row["pass"] == name} for name in ("defect", "reliance", "upkeep")}
+        self.assertEqual(states, {"defect": {"called"}, "reliance": {"called"}, "upkeep": {"failed"}})
+
+    def test_a_running_call_is_not_repeated_once_its_model_is_refused(self):
+        jobs = [SimpleNamespace(row={"model": "m"}, attempts=0, failure=None, seconds=900) for _ in range(12)]
+        started, twice = [], threading.Event()
+
+        def call(job, *rest):
+            started.append(job)
+            if job is not jobs[0]:
+                twice.wait(30)  # The others are still running when the first has been refused twice.
+
+        def settle(args, job, ended):
+            job.attempts, job.failure = job.attempts + 1, ReviewError("usage limit reached")
+            if jobs[0].attempts == 2:
+                twice.set()
+            return False
+        with patch.object(deep, "call", call), patch.object(deep, "settle", settle), \
+                patch.object(failures, "classify", lambda error: (failures.PROVIDER_QUOTA, "")):
+            deep.run_jobs(None, jobs, self.root, {}, time.monotonic() + 9999, lambda: None)
+        self.assertEqual(len(started), deep.PARALLEL + 1)
+        self.assertEqual([job.row.get("reason") for job in jobs], [None] * deep.PARALLEL + [deep.REFUSED] * (12 - deep.PARALLEL))
 
     def test_a_failure_whose_retry_succeeded_is_not_the_cause(self):
         seen, real = [], f1.run
@@ -880,7 +910,7 @@ class DeepTests(unittest.TestCase):
     def test_no_call_starts_with_too_little_time_left(self):
         """The check before a call can take a while itself: the time left is what remains after it."""
         now, started = [0.0], []
-        jobs = [SimpleNamespace(attempts=0, seconds=900, row={}, number=number) for number in range(3)]
+        jobs = [SimpleNamespace(attempts=0, seconds=900, row={"model": "m"}, number=number) for number in range(3)]
 
         def before_call():
             now[0] += 100
@@ -895,7 +925,7 @@ class DeepTests(unittest.TestCase):
             deep.run_jobs(None, jobs, None, None, 200 + deep.LEAST_SECONDS, before_call)
         # The third check leaves less than the least time, so its call is not made.
         self.assertEqual(sorted(started), [(0, 100 + deep.LEAST_SECONDS), (1, deep.LEAST_SECONDS)])
-        self.assertEqual([job.row for job in jobs], [{}, {}, {"state": "failed", "reason": "the review ran out of time"}])
+        self.assertEqual([{key: job.row[key] for key in job.row if key != "model"} for job in jobs], [{}, {}, {"state": "failed", "reason": "the review ran out of time"}])
 
     def test_a_call_past_its_own_time_is_ended(self):
         self.plan(sleep=30)

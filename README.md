@@ -766,8 +766,8 @@ value. The others follow under **More findings** and in follow-up comments, as i
 holds all of them. When the checking pass fails, its findings are marked unverified and the review is partial.
 
 At most six calls run at once. A defect or reliance call can take 30 minutes and any other 15, and each is tried once
-more when it fails. When a call is refused twice for its
-sign-in or a used-up quota, no other call of that stage is started. All calls together keep to two hours, of which the last 30 minutes are for the checking pass: a
+more when it fails. When a call is refused twice for its sign-in or a used-up quota, no other call of that stage is
+started with its model. All calls together keep to two hours, of which the last 30 minutes are for the checking pass: a
 call of the three finding passes that has not started after 90 minutes counts as failed. No call starts with less than
 two minutes left. The report has one row for each call with its model and token usage. `--estimate` counts the prompts
 of the three finding passes; the checking pass depends on what they find.
