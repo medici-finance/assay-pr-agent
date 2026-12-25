@@ -799,6 +799,25 @@ class DeepTests(unittest.TestCase):
         self.assertEqual(report["omitted"], ["x.py"])
         self.assertIn("Defect pass: failed. Unopened diffs: 1.", self.comment(report)[0])
 
+    def test_no_call_is_started_once_the_account_is_refused(self):
+        text = "".join(f"line {number} of this file\n" for number in range(400))
+        self.commit(**{f"{name}.py": text for name in "abcdefgh"})
+        for error, category in (("Your credit balance is too low", "provider-quota"), ("Not logged in", "provider-auth"),
+                                ("Overloaded", None)):
+            with self.subTest(error), patch.object(deep, "PARALLEL", 1), patch.object(deep.split, "__defaults__", (2500,)):
+                self.plan(fail={"defect": 99, "reliance": 99, "upkeep": 99}, error=error)
+                code, report = self.call()
+            rows = report["passes"]
+            self.assertEqual((code, report["state"]), (2, "model-unavailable"))
+            self.assertGreater(len(rows), 9)
+            self.assertEqual({row["state"] for row in rows}, {"failed"})
+            unstarted = [row for row in rows if row["reason"] == deep.REFUSED]
+            if category:
+                self.assertEqual(report["failure"]["category"], category)
+                self.assertEqual((len(unstarted), report["model_invocations"]), (len(rows) - 1, 2))
+            else:
+                self.assertEqual((unstarted, report["model_invocations"]), ([], 2 * len(rows)))
+
     def test_a_failure_whose_retry_succeeded_is_not_the_cause(self):
         seen, real = [], f1.run
 
