@@ -758,12 +758,13 @@ longer than 600 characters (768 bytes) is cut there. A file counts as opened whe
 pass that completed. `left_out` in the JSON report says why a file was not read in full.
 
 The findings of all three passes are checked against the frozen head as above, but one that does not touch a changed
-line, such as a caller the change missed or a document it made wrong, is kept: it is marked `outside the changed
-lines` and comes after the others. A finding about a whole file, or about a deleted one, has line 0. Wrong and
-duplicate findings are dropped; the `dropped` rows of the JSON report hold their text and the reason. The comment
-first lists at most 10 findings, each of high severity or with a value of at least 50, ordered by severity and then
-value. The others follow under **More findings** and in follow-up comments, as in other reviews, and the JSON report
-holds all of them. When the checking pass fails, its findings are marked unverified and the review is partial.
+line, such as a caller the change missed or a document it made wrong, is kept: it is marked `outside the changed lines`
+and comes after the others. A finding about a whole file, or about a deleted one, has line 0. Wrong and duplicate
+findings are dropped; the `dropped` rows of the JSON report hold their text and the reason. The comment first lists at
+most 10 findings, each of high severity, with a value of at least 50 or unverified, ordered by severity and then value.
+An unverified finding has no value and is ordered by the confidence of the pass that found it. The others follow under
+**More findings** and in follow-up comments, as in other reviews, and the JSON report holds all of them. When the
+checking pass fails, its findings are marked unverified and the review is partial.
 
 At most six calls run at once. A defect or reliance call can take 30 minutes and any other 15, and each is tried once
 more when it fails. When a model is refused twice in a row for the sign-in or a used-up quota, no other call of that
