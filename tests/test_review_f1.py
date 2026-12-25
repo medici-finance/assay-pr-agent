@@ -1506,6 +1506,16 @@ class F1Tests(unittest.TestCase):
             self.assertEqual([bool(json.loads(line)["result"].get("isError")) for line in done.stdout.splitlines()],
                              [False, True])
 
+    def test_a_compact_page_names_its_file_as_the_tools_do_and_keeps_windows_line_endings(self):
+        (self.repo / "café\u202e.md").write_bytes(b"one\r\ntwo\rhalf\r\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "names")
+        with tempfile.TemporaryDirectory() as scratch, contextlib.closing(f1_navigator.Navigator(
+                str(self.repo), self.base, self.git("rev-parse", "HEAD"), scratch)) as nav:
+            page = f1_navigator.compact("read", nav.call("read", {"path": "café\\u202e.md"}))
+            self.assertEqual(page.split("\n"), ['"café\\\\u202e.md" at head', "1: one\r", "2: two<U+000D>half\r", "end of file"])
+            self.assertEqual(nav.real(json.loads(page.partition(" at ")[0])), "café\u202e.md")
+
     def test_a_compact_page_keeps_to_its_bytes_and_continues(self):
         """A page the CLI would not pass on ends early. The receipts say what it held, so the coverage stays exact."""
         self.git("checkout", "--", "x.py")

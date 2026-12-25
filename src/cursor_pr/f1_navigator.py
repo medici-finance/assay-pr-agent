@@ -643,7 +643,9 @@ def numbered(name, row):
     if name == "diff":
         number += f"|{row.get('base_line', '')}|{row.get('head_line', '')}"
     more = f" [next_column {row['next_column']}]" if "next_column" in row else ""
-    return f"{number}: {visible(row['text'])}{more}"
+    # The carriage return of a Windows line ending is no news, and the prompts leave it alone too.
+    ending = "\r" if not more and row["text"].endswith("\r") else ""
+    return f"{number}: {visible(row['text'].removesuffix(ending))}{ending}{more}"
 
 
 def compact(name, value):
@@ -651,7 +653,7 @@ def compact(name, value):
     Every source line starts with its own number, so text in it cannot pass for another line or a field."""
     if name in ("read", "diff"):
         rows = [numbered(name, row) for row in value["rows"]]
-        head = f"{json.dumps(value['path'])} at {value['tree']}"
+        head = f"{json.dumps(spelled(value['path']), ensure_ascii=False)} at {value['tree']}"
         if name == "diff":
             head += " (patch line|base line|head line: text)"
         end = value["next_start_line"]
