@@ -1,7 +1,8 @@
-"""Assay F1 on Claude: two finding passes over the whole diff, then a check of every finding.
+"""Assay F1 on Claude: three finding passes over the whole diff, then a check of every finding.
 
 The diff goes straight into the prompts, with its head line numbers, in parts of about 20,000 tokens. For every
-part a defect pass and an upkeep pass read it on their own, each with the frozen Git navigator as its only tools.
+part a defect pass, a reliance pass (what depended on the old behavior) and an upkeep pass read it on their own, each
+with the frozen Git navigator as its only tools.
 A checking pass then tries to prove each finding wrong, corrects its severity and says what it is worth. The prompts,
 the answer schemas and the way a diff is split were measured together: change one only with a new measurement."""
 from collections import Counter, deque
@@ -23,9 +24,10 @@ from .setup import state_dir
 from .source import ReviewError
 
 
-MODEL = "claude-opus-5-6"  # The defect and checking passes. The model setting replaces it for both.
+MODEL = "claude-opus-5-6"  # All passes but upkeep. The model setting replaces it for them.
 UPKEEP_MODEL = "claude-sonnet-5-6"
 DEFECT_EFFORT = "xhigh"  # As the Codex passes of F1.
+RELIED_EFFORT = "xhigh"
 UPKEEP_EFFORT = "high"
 CHECK_EFFORT = "high"
 SYSTEM = '''You review one pull request and report the defects a senior maintainer would want fixed before merge.
@@ -41,6 +43,12 @@ Rules for every finding:
 DEFECT = '''Find everything in this change that behaves wrongly or could.
 Go through the diff hunk by hunk. For each changed function ask: what did the old code guarantee that the new code does not; what happens with empty, null, zero, negative, huge, duplicate, unicode, concurrent or out-of-order input; what if the call it makes fails, times out or returns something unexpected; is every resource released; who calls this, and do all callers still work; do names, types, units, defaults and config keys agree across files; is untrusted input trusted; is a secret exposed; does it do needless work in a loop. Then compare the code with what the description says it does.
 Read the definitions, callers, sibling implementations, schemas and tests you need to be sure.'''
+RELIED = '''Other reviewers read this diff line by line. Your job is what they miss: something that relied on the old behaviour, and the unusual but realistic situation in which the new code fails.
+Work in three steps and do not skip any, even when the change looks small or safe.
+1. List for yourself each thing the change alters: a value that can now be empty, null, zero, repeated, reordered, shared, borrowed or of another type; a call that now happens, no longer happens, or happens at another time or in another thread; an option, flag, limit, default, name, format or error that means something else; a guard, copy, lock, sort or cleanup that moved or went away.
+2. For each one, search the repository for everybody who depends on it: direct callers, callers of callers, overriding and sibling implementations, other platforms or variants of the same thing, serialised data, configuration, plugins and user code that implements the interface, and code that never names it but assumes its result (an order, an offset, a size, a non-null, a drop, a single partition). Read that code. Ask whether it still holds.
+3. For each new or changed line, build the hardest realistic case against it: the setting is 0, negative or missing; the other side is a proxy, an old version or another vendor; user code called from here throws, re-enters or frees what you hold; it is cancelled or closed halfway; the same resource is used twice; it runs for days. Trace the exact steps to the wrong result, and look for the code that would prevent it.
+Report what survives. Prefer one traced failure over five general worries.'''
 UPKEEP = '''Another reviewer covers runtime bugs. You cover everything else a careful maintainer would ask to have fixed:
 - tests that are missing for changed behaviour or its failure path, that assert nothing useful, that would pass if the code were broken, or that depend on time, order or the network;
 - comments, docs, README, changelog, help text, examples, types or API descriptions that disagree with the code after this change;
@@ -77,7 +85,7 @@ CHECK_SCHEMA = listed(["id", "verdict", "severity", "value", "why"], {
     "id": {"type": "integer"}, "verdict": {"type": "string", "enum": ["confirmed", "plausible", "wrong", "duplicate"]},
     "duplicate_of": {"type": "integer"}, "severity": LEVEL, "value": PERCENT, "why": {"type": "string"}})
 # (name, instructions, title of its findings)
-LENSES = (("defect", DEFECT, "Defect"), ("upkeep", UPKEEP, "Upkeep"))
+LENSES = (("defect", DEFECT, "Defect"), ("reliance", RELIED, "Reliance"), ("upkeep", UPKEEP, "Upkeep"))
 CHECKING = "check"
 TOOLS = tuple(f1_navigator.TOOLS)
 # The checking pass has a tool list and navigator options of its own, so that a tool can be given to it alone.
@@ -93,7 +101,7 @@ UNREVIEWED = "lock, generated, minified or binary file"
 CHECKED_TOGETHER = 25
 PARALLEL = 6
 ATTEMPTS = 2
-DEFECT_SECONDS = 1800  # One call. The defect pass thinks longest.
+LONG_CALL_SECONDS = 1800  # One call of the defect or the reliance pass, which think longest.
 CALL_SECONDS = 900  # One call of the other passes.
 # All calls of one review end within this time, which the poller's deadline allows for (f1.deadline). The checking
 # pass keeps the last part of it for itself.
@@ -556,19 +564,19 @@ def opened_paths(jobs):
 
 def summary(report):
     """The lines of the posted comment that say what ran."""
-    lines = ["Assay F1: a defect pass and an upkeep pass over the diff, then a check of each finding, with no "
+    lines = ["Assay F1: a defect, a reliance and an upkeep pass over the diff, then a check of each finding, with no "
              "input-token budget. Static scanners and CI reports are not part of Assay F1."]
     rows = report.get("passes", ())
-    for name, _, _ in LENSES:
+    for name, _, title in LENSES:
         mine = [row for row in rows if row["pass"] == name]
         failed = [row for row in mine if row["state"] != "called"]
         if not mine:
             continue
         if not failed:
-            lines.append(f"{name.capitalize()} pass: called.")
+            lines.append(f"{title} pass: called.")
             continue
         unopened = len({path for row in failed for path in row["files"]})
-        lines.append(f"{name.capitalize()} pass: failed"
+        lines.append(f"{title} pass: failed"
                      + (f" for {len(failed)} of {len(mine)} parts of the diff" if len(mine) > 1 else "")
                      + f". Unopened diffs: {unopened}.")
     check = report.get("verification") or {}
@@ -591,8 +599,8 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
     started = time.monotonic()
     model = args.model if args.model and args.model != "auto" else MODEL
     args.model = model
-    models = {"defect": model, "upkeep": UPKEEP_MODEL, CHECKING: model}
-    efforts = {"defect": DEFECT_EFFORT, "upkeep": UPKEEP_EFFORT, CHECKING: CHECK_EFFORT}
+    models = {"defect": model, "reliance": model, "upkeep": UPKEEP_MODEL, CHECKING: model}
+    efforts = {"defect": DEFECT_EFFORT, "reliance": RELIED_EFFORT, "upkeep": UPKEEP_EFFORT, CHECKING: CHECK_EFFORT}
     with tempfile.TemporaryDirectory(prefix="assay-f1-") as scratch, closing(
             f1_navigator.Navigator(checkout, change.base, change.head, scratch, target, change.patch_base)) as navigator:
         paths = set(navigator.changes)
@@ -614,7 +622,7 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
             report["passes"].append(row)
             report["estimated_input_tokens"] += row["estimated_input_tokens"]
             return Job(row, prompt, system, schema, [*server, *options], tools, subject, efforts[name],
-                       DEFECT_SECONDS if name == "defect" else CALL_SECONDS)
+                       LONG_CALL_SECONDS if name in ("defect", "reliance") else CALL_SECONDS)
 
         def numbered(index, total):
             return f" {index + 1}/{total}" if total > 1 else ""
@@ -638,9 +646,13 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
             env = login_env("claude", directory)
             run_jobs(args, jobs, scratch, env, started + REVIEW_SECONDS - CHECK_SECONDS, before_call)
             titles, budget = {name: title for name, _, title in LENSES}, {"seconds": f1.REPLAY_SECONDS}
+            first = {}  # The title of each finding: the same words on the same lines from another pass are one finding.
             for done in jobs:
                 if done.answer:
                     found, lost = accepted(done.answer.items, navigator, budget, titles[done.row["pass"]])
+                    for item in found:
+                        place = item["path"], item["line"], item["end_line"], item["message"]
+                        item["title"] = first.setdefault(place, item["title"])
                     findings = engine.merge_findings(findings, found)
                     report["dropped"].extend(lost)
             findings.sort(key=lambda item: (item["path"], item["line"]))

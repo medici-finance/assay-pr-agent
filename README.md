@@ -728,13 +728,14 @@ covers only the initial instructions and metadata. A partial result identifies m
 
 With the Claude provider the diff itself goes into the prompts, with its head line numbers, in parts of about 20,000
 tokens. Files stay whole unless one is larger than a part and a half; it is then split between hunks, or between lines
-inside a very long one. For each part two passes run on their own: a **defect** pass, which looks for wrong behavior,
-on `claude-opus-5-6`, and an **upkeep** pass, which looks for missing tests, stale documentation, dead code and the
-like, on `claude-sonnet-5-6`. A **checking** pass on `claude-opus-5-6` then takes up to 25 findings at a time and
-tries to prove each one wrong. It calls a finding confirmed, plausible, wrong or a duplicate, corrects its severity
-and gives it a value from 0 to 100. The model setting (`REVIEW_MODEL` or `--model`) replaces the model of the defect
-and checking passes. The upkeep pass keeps its own. The defect pass runs with `xhigh` effort, the other two with
-`high`.
+inside a very long one. For each part three passes run on their own: a **defect** pass, which looks for wrong
+behavior, and a **reliance** pass, which looks for code that relied on the old behavior and for unusual situations in
+which the new code fails, both on `claude-opus-5-6`, and an **upkeep** pass, which looks for missing tests, stale
+documentation, dead code and the like, on `claude-sonnet-5-6`. A **checking** pass on `claude-opus-5-6` then takes up
+to 25 findings at a time and tries to prove each one wrong. It calls a finding confirmed, plausible, wrong or a
+duplicate, corrects its severity and gives it a value from 0 to 100. The model setting (`REVIEW_MODEL` or `--model`)
+replaces the model of the defect, reliance and checking passes. The upkeep pass keeps its own. The defect and reliance
+passes run with `xhigh` effort, the other two with `high`.
 
 Every pass has the same read-only Git navigator as its only tools. Claude starts in an empty directory with the
 sign-in profile's environment, no built-in tools, no skills, no other MCP server, no saved session, and no user,
@@ -751,19 +752,19 @@ and does not count as opened, which makes the review partial, and a line longer 
 there. A file counts as opened when its diff was in the prompts of a pass that completed. `left_out` in the JSON
 report says why a file was not read in full.
 
-Findings are checked against the frozen head as above, but one that does not touch a changed line, such as a caller
-the change missed or a document it made wrong, is kept: it is marked `outside the changed lines` and comes after the
-others. A finding about a whole file, or about a deleted one, has line 0. Wrong and duplicate findings are dropped;
-the `dropped` rows of the JSON report hold their text and the reason. The comment first lists at most 10 findings,
-each of high severity or with a value of at least 50, ordered by severity and then value. The others follow under
-**More findings** and in follow-up comments, as in other reviews, and the JSON report holds all of them. When the
-checking pass fails, its findings are marked unverified and the review is partial.
+The findings of all three passes are checked against the frozen head as above, but one that does not touch a changed
+line, such as a caller the change missed or a document it made wrong, is kept: it is marked `outside the changed
+lines` and comes after the others. A finding about a whole file, or about a deleted one, has line 0. Wrong and
+duplicate findings are dropped; the `dropped` rows of the JSON report hold their text and the reason. The comment
+first lists at most 10 findings, each of high severity or with a value of at least 50, ordered by severity and then
+value. The others follow under **More findings** and in follow-up comments, as in other reviews, and the JSON report
+holds all of them. When the checking pass fails, its findings are marked unverified and the review is partial.
 
-At most six calls run at once. A defect call can take 30 minutes and any other 15, and each is tried once more when it
-fails. All calls together keep to two hours, of which the last 30 minutes are for the checking pass: a defect or
-upkeep call that has not started after 90 minutes counts as failed. The report has one row for each call with its
-model and token usage. `--estimate` counts the prompts of the defect and upkeep passes; the checking pass depends on
-what they find.
+At most six calls run at once. A defect or reliance call can take 30 minutes and any other 15, and each is tried once
+more when it fails. All calls together keep to two hours, of which the last 30 minutes are for the checking pass: a
+call of the three finding passes that has not started after 90 minutes counts as failed. The report has one row for
+each call with its model and token usage. `--estimate` counts the prompts of the three finding passes; the checking
+pass depends on what they find.
 
 ### Repository review guidance
 

@@ -426,7 +426,7 @@ def configure_locked(state, force_login):
     if backend in ("codex", "claude") and mode == "login":
         default = "y" if previous.get("REVIEW_F1_ENABLED") == "1" else "n"
         passes = ("two Codex passes" if backend == "codex" else
-                  "two Claude passes for each part of the diff and a check of every finding,")
+                  "three Claude passes for each part of the diff and a check of every finding,")
         answer = ask(f"Enable /review-f1 ({passes} with no input-token budget)? (y/n)", default)
         settings["REVIEW_F1_ENABLED"] = "1" if answer.lower() in ("y", "yes") else "0"
     bundle = Path(tempfile.mkdtemp(dir=state, prefix=".review-setup-"))

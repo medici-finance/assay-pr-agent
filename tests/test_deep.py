@@ -33,7 +33,8 @@ argv, prompt = sys.argv[1:], sys.stdin.read()
 def value(name):
     return argv[argv.index(name) + 1]
 system = value("--system-prompt")
-name = "check" if system.startswith("You are the last check") else "upkeep" if prompt.startswith("Another reviewer") else "defect"
+name = ("check" if system.startswith("You are the last check") else "upkeep" if prompt.startswith("Another reviewer")
+        else "reliance" if prompt.startswith("Other reviewers") else "defect")
 calls = home / "calls"
 calls.mkdir(exist_ok=True)
 earlier = len(list(calls.glob(name + "-*")))
@@ -270,7 +271,7 @@ class DeepTests(unittest.TestCase):
         code, report = self.call()
         self.assertEqual((code, report["state"]), (0, "reviewed"), report)
         calls = self.calls()
-        self.assertEqual([row["name"] for row in calls], ["check", "defect", "upkeep"])
+        self.assertEqual([row["name"] for row in calls], ["check", "defect", "reliance", "upkeep"])
         for row in calls:
             argv = row["argv"]
 
@@ -294,16 +295,20 @@ class DeepTests(unittest.TestCase):
             # Nothing of the change is on the command line.
             self.assertFalse([part for part in argv if "+new" in part or "<diff>" in part])
         self.assertEqual({row["name"]: row["argv"][row["argv"].index("--model") + 1] for row in calls},
-                         {"defect": "claude-opus-5-6", "upkeep": "claude-sonnet-5-6", "check": "claude-opus-5-6"})
+                         {"defect": "claude-opus-5-6", "reliance": "claude-opus-5-6", "upkeep": "claude-sonnet-5-6",
+                          "check": "claude-opus-5-6"})
         self.assertEqual({row["name"]: row["argv"][row["argv"].index("--effort") + 1] for row in calls},
-                         {"defect": "xhigh", "upkeep": "high", "check": "high"})
+                         {"defect": "xhigh", "reliance": "xhigh", "upkeep": "high", "check": "high"})
+        for row, lens in zip(calls[1:], (deep.DEFECT, deep.RELIED, deep.UPKEEP)):
+            self.assertTrue(row["prompt"].startswith(lens + "\n\n<pull_request>"))
         self.assertEqual(calls[1]["argv"][calls[1]["argv"].index("--system-prompt") + 1], deep.SYSTEM)
 
-    def test_the_model_setting_replaces_the_defect_and_checking_model(self):
+    def test_the_model_setting_replaces_every_model_but_upkeeps(self):
         self.plan(defect=[finding("Breaks.")])
         report = self.call("--model", "claude-example-9")[1]
         self.assertEqual([(row["name"], row["model"], row["models"]) for row in report["passes"]],
                          [("defect", "claude-example-9", ["claude-example-9"]),
+                          ("reliance", "claude-example-9", ["claude-example-9"]),
                           ("upkeep", "claude-sonnet-5-6", ["claude-sonnet-5-6"]),
                           ("check", "claude-example-9", ["claude-example-9"])])
         self.assertIn("Claude Code ` claude-example-9 `, ` claude-sonnet-5-6 `", self.comment(report)[0])
@@ -370,6 +375,31 @@ class DeepTests(unittest.TestCase):
         self.assertLess(text.index("<details>"), text.index("Low value."))
         self.assertIn("Coverage: opened diffs for 2 of 2 changed paths.", text)
 
+    def test_the_reliance_pass_shares_the_checks_the_check_and_the_cap(self):
+        """What it finds is held to the frozen head, joined with the other passes' and rated in the one checking stage."""
+        self.commit(**{"x.py": "".join(f"new {number}\n" for number in range(1, 21))})
+        self.plan(defect=[finding(f"Problem {number}.", line=number) for number in range(1, 9)] + [finding("Said twice.", line=9)],
+                  reliance=[finding("Caller breaks.", "caller.py"), finding("Said twice.", line=9, severity="high"),
+                            finding("Order relied on.", line=10, severity="high"), finding("Past the end.", line=400),
+                            finding("False alarm.", line=11)],
+                  upkeep=[finding("Said twice.", line=9), finding("No test.", line=12)],
+                  verdicts={"False alarm.": {"verdict": "wrong"}, "Caller breaks.": {"severity": "high", "value": 99}})
+        code, report = self.call()
+        self.assertEqual((code, report["state"], report["coverage"]["diff_paths_opened"]), (0, "reviewed", 1), report)
+        self.assertEqual(len(self.calls("check")), 1)
+        self.assertEqual(report["verification"], {"state": "filtered", "before": 13, "after": 12})
+        found = {row["message"]: row for row in report["findings"]}
+        self.assertEqual((found["Said twice."]["title"], found["Said twice."]["severity"]), ("Defect", "high"))
+        self.assertEqual(found["Order relied on."]["title"], "Reliance")
+        self.assertEqual(found["Caller breaks."]["title"], "Reliance outside the changed lines")
+        self.assertEqual([(row["title"], row["message"]) for row in report["dropped"]],
+                         [("Reliance", "Past the end."), ("Reliance", "False alarm.")])
+        self.assertEqual([row["message"] for row in report["findings"]][:2], ["Said twice.", "Order relied on."])
+        self.assertEqual([row["message"] for row in report["findings"] if row.get("beyond_cap")], ["No test.", "Caller breaks."])
+        text = self.comment(report)[0]
+        self.assertIn("Reliance pass: called.", text)
+        self.assertIn("[High] ` Confirmed Reliance `. ` Order relied on. `", text)
+
     def test_a_file_without_lines_to_cite_keeps_its_findings(self):
         (self.repo / "link").symlink_to("x.py")
         self.commit(**{"empty.py": "", "data.bin": b"\0\1"})
@@ -413,7 +443,8 @@ class DeepTests(unittest.TestCase):
         self.commit(**{"x.py": "".join(f"new {number}\n" for number in range(1, 71))})
         self.plan(defect=[finding(f"Problem {number}. " + "detail " * 60, line=number) for number in range(1, 71)])
         report = self.call()[1]
-        self.assertEqual([row["name"] for row in report["passes"]], ["defect", "upkeep", "check 1/3", "check 2/3", "check 3/3"])
+        self.assertEqual([row["name"] for row in report["passes"]],
+                         ["defect", "reliance", "upkeep", "check 1/3", "check 2/3", "check 3/3"])
         self.assertEqual(sum(not row.get("beyond_cap") for row in report["findings"]), 10)
         texts = self.comment(report)
         self.assertGreater(len(texts), 1)
@@ -457,17 +488,18 @@ class DeepTests(unittest.TestCase):
         code, report = self.call()
         self.assertEqual((code, report["state"]), (0, "reviewed"), report)
         self.assertEqual([(row["name"], row["state"], row["model_invocations"]) for row in report["passes"]],
-                         [("defect", "called", 1), ("upkeep", "called", 2), ("check", "called", 1)])
-        self.assertEqual(report["model_invocations"], 4)
-        self.assertEqual(report["model_usage"], dict(input_tokens=40, cache_creation_input_tokens=12,
-                                                     cache_read_input_tokens=20, output_tokens=8))
+                         [("defect", "called", 1), ("reliance", "called", 1), ("upkeep", "called", 2),
+                          ("check", "called", 1)])
+        self.assertEqual(report["model_invocations"], 5)
+        self.assertEqual(report["model_usage"], dict(input_tokens=50, cache_creation_input_tokens=15,
+                                                     cache_read_input_tokens=25, output_tokens=10))
         self.assertEqual(report["missing_usage_passes"], [])
         text, = self.comment(report)
-        self.assertIn("4 model calls. No input-token budget; the CLI reported 40 uncached input", text)
-        self.plan(no_usage=["upkeep"])
-        self.assertEqual(self.call()[1]["missing_usage_passes"], ["upkeep"])
+        self.assertIn("5 model calls. No input-token budget; the CLI reported 50 uncached input", text)
+        self.plan(no_usage=["reliance", "upkeep"])
+        self.assertEqual(self.call()[1]["missing_usage_passes"], ["reliance", "upkeep"])
 
-    def test_a_failed_part_leaves_its_files_to_the_other_pass(self):
+    def test_a_failed_part_leaves_its_files_to_the_other_passes(self):
         text = "".join(f"line {number} of this file\n" for number in range(40))
         self.commit(**{"a.py": text, "b.py": text})
         self.plan(defect=[finding("Breaks.")], fail={"defect": 9}, only="part 1 of 2")
@@ -476,11 +508,16 @@ class DeepTests(unittest.TestCase):
             code, report = self.call()
         self.assertEqual((code, report["state"]), (2, "partial"))
         self.assertEqual({row["name"]: row["state"] for row in report["passes"]},
-                         {"defect 1/2": "failed", "upkeep 1/2": "called", "defect 2/2": "called", "upkeep 2/2": "called",
-                          "check": "called"})
+                         {"defect 1/2": "failed", "reliance 1/2": "called", "upkeep 1/2": "called",
+                          "defect 2/2": "called", "reliance 2/2": "called", "upkeep 2/2": "called", "check": "called"})
         self.assertEqual((report["omitted"], report["coverage"]["diff_paths_opened"]), ([], 3))
         self.assertIn("Defect pass: failed for 1 of 2 parts of the diff. Unopened diffs: 1.", self.comment(report)[0])
-        self.plan(fail={"defect": 9, "upkeep": 9}, only="part 1 of 2")
+        self.plan(fail={"defect": 9, "reliance": 9}, only="part 1 of 2")
+        with patch.object(deep, "split", lambda nav: real(nav, cap=300)):
+            report = self.call()[1]
+        self.assertEqual((report["state"], report["omitted"]), ("partial", []))  # The upkeep pass read it.
+        self.assertIn("Reliance pass: failed for 1 of 2 parts of the diff. Unopened diffs: 1.", self.comment(report)[0])
+        self.plan(fail={"defect": 9, "reliance": 9, "upkeep": 9}, only="part 1 of 2")
         with patch.object(deep, "split", lambda nav: real(nav, cap=300)):
             report = self.call()[1]
         self.assertEqual((report["state"], report["omitted"]), ("partial", ["a.py"]))
@@ -505,10 +542,10 @@ class DeepTests(unittest.TestCase):
         self.assertIn("1 finding could not be verified.", self.comment(report)[0])
 
     def test_no_answer_at_all_names_the_cause(self):
-        self.plan(fail={"defect": 9, "upkeep": 9}, error="API Error: 429 rate limit exceeded")
+        self.plan(fail={"defect": 9, "reliance": 9, "upkeep": 9}, error="API Error: 429 rate limit exceeded")
         code, report = self.call()
         self.assertEqual((code, report["state"], report["failure"]["category"]), (2, "model-unavailable", "provider-rate-limited"))
-        self.assertEqual(report["model_invocations"], 4)
+        self.assertEqual(report["model_invocations"], 6)
         self.assertEqual(report["omitted"], ["x.py"])
         self.assertIn("Defect pass: failed. Unopened diffs: 1.", self.comment(report)[0])
 
@@ -526,7 +563,7 @@ class DeepTests(unittest.TestCase):
                                  {"Claude did not return a usable list of findings"})
         with patch.object(deep, "ANSWER_BYTES", 40), patch.object(deep, "ATTEMPTS", 1):
             self.plan(defect=[finding("Too long an answer.")])
-            self.assertEqual([row["state"] for row in self.call()[1]["passes"]], ["failed", "called"])
+            self.assertEqual([row["state"] for row in self.call()[1]["passes"]], ["failed", "called", "called"])
 
     def test_half_an_emoji_reaches_the_check_as_text(self):
         self.plan(defect=[finding("Breaks \ud83d here.")])
@@ -554,19 +591,19 @@ class DeepTests(unittest.TestCase):
         # All calls together keep to the time the poller allows.
         self.assertLess(deep.REVIEW_SECONDS + 2 * supervise.GRACE_SECONDS + 10, f1.deadline())
         self.assertLess(deep.CALL_SECONDS, deep.CHECK_SECONDS)
-        self.assertLess(deep.ATTEMPTS * deep.DEFECT_SECONDS, deep.REVIEW_SECONDS - deep.CHECK_SECONDS)
+        self.assertLess(deep.ATTEMPTS * deep.LONG_CALL_SECONDS, deep.REVIEW_SECONDS - deep.CHECK_SECONDS)
 
     def test_a_call_past_its_own_time_is_ended(self):
         self.plan(sleep=30)
         started = time.monotonic()
-        with (patch.object(deep, "DEFECT_SECONDS", 2), patch.object(deep, "CALL_SECONDS", 1),
+        with (patch.object(deep, "LONG_CALL_SECONDS", 2), patch.object(deep, "CALL_SECONDS", 1),
               patch.object(deep, "ATTEMPTS", 1)):
             report = self.call()[1]
         self.assertLess(time.monotonic() - started, 20)
-        self.assertEqual((report["state"], report["model_invocations"]), ("model-unavailable", 2))
-        self.assertEqual(report["missing_usage_passes"], ["defect", "upkeep"])
+        self.assertEqual((report["state"], report["model_invocations"]), ("model-unavailable", 3))
+        self.assertEqual(report["missing_usage_passes"], ["defect", "reliance", "upkeep"])
         self.assertEqual([row["reason"] for row in report["passes"]],
-                         ["Claude exceeded the 2-second limit", "Claude exceeded the 1-second limit"])
+                         ["Claude exceeded the 2-second limit"] * 2 + ["Claude exceeded the 1-second limit"])
         self.assertIn(failures.PLAIN[failures.PROVIDER_TIMEOUT], self.comment(report)[0])
 
     def run_directly(self, before_call, **files):
@@ -589,7 +626,7 @@ class DeepTests(unittest.TestCase):
         with patch.object(deep, "split", lambda nav: real(nav, cap=300)):
             report, _ = self.run_directly(admitted, **{f"f{number}.py": text for number in range(5)})
         self.assertEqual(admitted.count, report["model_invocations"])
-        self.assertGreaterEqual(admitted.count, 11)
+        self.assertGreaterEqual(admitted.count, 16)  # Three passes over five parts, and a retry.
         self.assertEqual(threads, {threading.main_thread()})
         rows = self.calls()
         self.assertTrue(all("ended" in row for row in rows))
@@ -622,7 +659,7 @@ class DeepTests(unittest.TestCase):
         code, report = self.call("--estimate")
         self.assertEqual((code, report["state"], report["model_invocations"], self.calls()), (0, "estimate", 0, []))
         self.assertEqual([(row["name"], row["state"]) for row in report["passes"]],
-                         [("defect", "planned"), ("upkeep", "planned")])
+                         [("defect", "planned"), ("reliance", "planned"), ("upkeep", "planned")])
         self.assertGreater(report["estimated_input_tokens"], 800)
         self.assertEqual(report["estimated_input_tokens"], sum(row["estimated_input_tokens"] for row in report["passes"]))
 
@@ -656,7 +693,7 @@ class DeepTests(unittest.TestCase):
             self.assertNotIn("Report nothing.", system)
             self.assertNotIn(review_rules.GUIDANCE_HEADER, row["prompt"])
         self.assertEqual(report["review_rules"]["passes"], {name: {"applied": [".assay-review.md"], "omitted": []}
-                                                            for name in ("defect", "upkeep", "check")})
+                                                            for name in ("defect", "reliance", "upkeep", "check")})
         self.assertIn("Repository guidance, upkeep: ` .assay-review.md `.", self.comment(report)[0])
         with patch.object(f1.guidance_target, "withheld", return_value="not-default-branch"):
             report = self.call()[1]

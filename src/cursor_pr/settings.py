@@ -21,7 +21,7 @@ from .login import login_directory, login_env
 FIELDS = (
     {"name": "REVIEW_F1_ENABLED", "section": "Timing and limits", "label": "Enable /review-f1",
      "help": "Independent review passes can read the frozen repository without an input-token budget: two with Codex; "
-             "with Claude two for each part of the diff, then a check of every finding. Requires a Codex or Claude "
+             "with Claude three for each part of the diff, then a check of every finding. Requires a Codex or Claude "
              "subscription login and no monthly input allowance.",
      "kind": "choice", "default": "0", "choices": (("0", "No"), ("1", "Yes"))},
     {"name": "REVIEW_MAX_INPUT_TOKENS", "section": "Timing and limits", "label": "Maximum input tokens per review",
