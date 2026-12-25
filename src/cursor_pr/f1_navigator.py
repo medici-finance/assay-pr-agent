@@ -3,6 +3,7 @@ import argparse
 import array
 import bisect
 import functools
+import importlib.util
 import itertools
 import codecs
 from collections import defaultdict
@@ -102,10 +103,10 @@ TOOLS = {item["name"]: item for item in (
 )}
 
 
-def validate(name, arguments):
-    if name not in TOOLS or not isinstance(arguments, dict):
+def validate(name, arguments, tools=TOOLS):
+    if name not in tools or not isinstance(arguments, dict):
         raise InputError("Unknown tool or invalid argument object")
-    shape = TOOLS[name]["inputSchema"]
+    shape = tools[name]["inputSchema"]
     if set(arguments) - shape["properties"].keys() or not set(shape["required"]) <= arguments.keys():
         raise InputError("Required argument missing or unexpected argument")
     for key, value in arguments.items():
@@ -162,6 +163,9 @@ def revision(s):
 
 
 class Navigator:
+    # The run_probe tool (probe.py), only in a server started with --probe.
+    probe = None
+
     def __init__(self, repo, base, head, scratch, target_repo=None, patch_base=None):
         if not GIT:
             raise InputError("Git is unavailable")
@@ -576,8 +580,13 @@ class Navigator:
                 seen += 1
         return {"revision":tree, "matches":matches, "next_offset":more}
 
+    def tools(self):
+        return {**TOOLS, "run_probe": self.probe.definition} if self.probe else TOOLS
+
     def call(self, name, args):
-        validate(name, args)
+        validate(name, args, self.tools())
+        if self.probe and name == "run_probe":
+            return self.probe.call(args)
         if "path" in args:
             args = dict(args, path=self.real(args["path"]))
         if name == "list_changed":
@@ -607,7 +616,7 @@ def reply(navigator, msg):
     elif method == "ping":
         result={}
     elif method == "tools/list":
-        result={"tools":list(TOOLS.values())}
+        result={"tools":list(navigator.tools().values())}
     elif method == "tools/call":
         try:
             value=navigator.call(params.get("name"), params.get("arguments",{}))
@@ -627,10 +636,19 @@ def main():
     parser.add_argument("--diff-log")
     parser.add_argument("--target-repo")
     parser.add_argument("--patch-base")
+    parser.add_argument("--probe", action="store_true", help="also offer run_probe, which runs code in a sandbox")
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pr-navigator-") as scratch, closing(
             Navigator(args.repo, args.base, args.head, scratch, args.target_repo, args.patch_base)) as nav:
-        serve(nav, sys.stdin.buffer, sys.stdout, args.diff_log)
+        if not args.probe:
+            serve(nav, sys.stdin.buffer, sys.stdout, args.diff_log)
+            return
+        # Loaded by path: this server runs isolated, without the package on its import path.
+        spec = importlib.util.spec_from_file_location("probe", Path(__file__).with_name("probe.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with closing(module.Tool(nav, scratch)) as nav.probe:
+            serve(nav, sys.stdin.buffer, sys.stdout, args.diff_log)
 
 
 class DiffProgress:
