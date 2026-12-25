@@ -81,8 +81,8 @@ LANGUAGES = {"python": ("python3", "assay_probe.py"), "node": ("node", "assay_pr
              "bash": ("bash", "assay_probe.sh"), "go": ("go", "assay_probe.go")}
 # What a `command` run may start: interpreters, toolchains and test runners, where installed.
 COMMANDS = ("python3", "python", "pytest", "node", "npm", "npx", "deno", "bun", "bash", "sh", "go", "gofmt",
-            "ruby", "bundle", "rake", "rspec", "perl", "prove", "php", "java", "javac", "mvn", "gradle", "cargo",
-            "rustc", "gcc", "g++", "cc", "c++", "clang", "make", "cmake", "ctest", "ninja", "dotnet")
+            "ruby", "bundle", "rake", "rspec", "perl", "prove", "php", "cargo", "rustc",
+            "gcc", "g++", "cc", "c++", "clang", "make", "cmake", "ctest", "ninja")
 SEARCH = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/local/go/bin")
 
 NAMESPACES = {"user": 0x10000000, "mnt": 0x00020000, "pid": 0x20000000, "net": 0x40000000,
@@ -127,7 +127,7 @@ ABSENT = {
 }
 # Judged by their arguments.
 JUDGED = {"clone": (56, 220), "socket": (41, 198), "socketpair": (53, 199), "ioctl": (16, 29),
-          "personality": (135, 92)}
+          "personality": (135, 92), "setrlimit": (160, 164), "prlimit64": (302, 261)}
 # A call newer than this file is one it has not judged.
 LAST_CALL = 466
 # By architecture: the kernel's name for it and its column above.
@@ -187,22 +187,33 @@ def put(path, text):
         file.write(text)
 
 
+def mounted():
+    """The mount points this process sees, with their options, in the order they were mounted."""
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as file:
+        for line in file:
+            point, options = line.split(" ")[4:6]
+            yield re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), point), options.split(",")
+
+
 def enter():
     """Give up root and enter new namespaces. The process that calls this is their owner; the next one
     it starts is the first inside."""
     if os.geteuid() == 0:
-        # The output pipes are opened again by programs that write to /dev/stdout.
-        for descriptor in (1, 2):
-            os.fchown(descriptor, OUTSIDE_ID, OUTSIDE_ID)
         # Inherited by the program, which cannot lower a value root has set: it is ended first
         # when the host itself is short of memory.
         put("/proc/self/oom_score_adj", "1000")
-        os.setgroups([])
-        os.setresgid(OUTSIDE_ID, OUTSIDE_ID, OUTSIDE_ID)
-        os.setresuid(OUTSIDE_ID, OUTSIDE_ID, OUTSIDE_ID)
+        try:
+            # The output pipes are opened again by programs that write to /dev/stdout.
+            for descriptor in (1, 2):
+                os.fchown(descriptor, OUTSIDE_ID, OUTSIDE_ID)
+            os.setgroups([])
+            os.setresgid(OUTSIDE_ID, OUTSIDE_ID, OUTSIDE_ID)
+            os.setresuid(OUTSIDE_ID, OUTSIDE_ID, OUTSIDE_ID)
+        except OSError as error:
+            raise Refused(f"giving up root: {error.strerror}") from None
     else:
         put("/proc/self/oom_score_adj", "1000")
-    if os.geteuid() == 0 or os.getuid() == 0:
+    if 0 in os.getresuid():
         raise Refused("the launcher is still root")
     user, group = os.getuid(), os.getgid()
     # A change of user hides the process from itself, and with it the files written below.
@@ -228,6 +239,7 @@ def furnish(config):
     if room is None:
         raise Refused("no directory to build the root at")
     sources = {source: os.open(source, os.O_PATH | os.O_CLOEXEC) for source in config["mounts"]}
+    inner = [point for point, _ in mounted() if any(point.startswith(source + "/") for source in sources)]
     devices = {name: os.open("/dev/" + name, os.O_PATH | os.O_CLOEXEC) for name in DEVICES}
     mount("probe", room, "tmpfs", MS_NOSUID | MS_NODEV, "size=1m,nr_inodes=4096,mode=755")
     for name in ("proc", "dev", "dev/shm", "etc", "tmp", "work", "old", "all"):
@@ -244,6 +256,13 @@ def furnish(config):
         mount(f"/proc/self/fd/{descriptor}", target, None, MS_BIND | MS_REC)
         seal(target, ATTR_RDONLY | ATTR_NOSUID | ATTR_NODEV)
         os.close(descriptor)
+    for point in inner:
+        # Something else the operator mounted there, such as a secret. It cannot be left out, so it is covered.
+        if os.path.isdir(room + point):
+            mount("probe", room + point, "tmpfs", MS_RDONLY | MS_NOSUID | MS_NODEV, "size=4k,nr_inodes=2,mode=755")
+        else:
+            mount("/dev/null", room + point, None, MS_BIND)
+            seal(room + point, ATTR_RDONLY | ATTR_NOSUID | ATTR_NOEXEC)
     for name, descriptor in devices.items():
         target = f"{room}/dev/{name}"
         os.close(os.open(target, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o644))
@@ -283,11 +302,12 @@ def seal_root():
 
 
 def settle(proc):
-    """Set what these namespaces may do through a full /proc, then leave a /proc of processes only."""
+    """Set what these namespaces may do through a full /proc, then leave a /proc of the program's own
+    processes only: not even the command line of the first process, which names paths of the host, shows there."""
     mount("proc", proc, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC)
     try:
         # No namespace can be made below this one, whatever the filter lets through.
-        for name in ("user", "mnt", "pid", "net", "ipc", "uts", "cgroup"):
+        for name in ("user", "mnt", "pid", "net", "ipc", "uts", "cgroup", "time"):
             put(f"{proc}/sys/user/max_{name}_namespaces", "0")
         # Memory held in the buffers of the run's own connections is no process's.
         for name in ("tcp_rmem", "tcp_wmem"):
@@ -295,7 +315,8 @@ def settle(proc):
     except OSError as error:
         raise Refused(f"limiting the namespaces: {error}") from None
     unmount(proc)
-    mount("proc", proc, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "subset=pid")
+    # Read-only: otherwise a run started without root could make itself the last to go when memory is short.
+    mount("proc", proc, "proc", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, "subset=pid,hidepid=invisible")
     socket.sethostname("probe")
     # The run's own loopback, so that a program can talk to itself. It leads nowhere else.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC) as control:
@@ -357,7 +378,7 @@ def unpack(config, pack):
 
 
 def limits(seconds):
-    for name, value in (("CORE", 0), ("CPU", int(seconds) + 2), ("DATA", MEMORY_BYTES), ("AS", ADDRESS_BYTES),
+    for name, value in (("CORE", 1), ("CPU", int(seconds) + 2), ("DATA", MEMORY_BYTES), ("AS", ADDRESS_BYTES),
                         ("NPROC", MAX_PROCESSES), ("NOFILE", MAX_OPEN_FILES), ("FSIZE", MAX_WRITTEN_FILE),
                         ("MEMLOCK", 65536), ("MSGQUEUE", 0), ("NICE", 0), ("RTPRIO", 0), ("SIGPENDING", 1024)):
         try:
@@ -415,6 +436,14 @@ def program(machine):
         # Typing into a terminal.
         "ioctl": ordered([[argument(1)], [(jeq, 0, 1, 0x5412), (ret, 0, 0, refuse)],
                           [(jeq, 0, 1, 0x541C), (ret, 0, 0, refuse)], [(ret, 0, 0, allow)]]),
+        # The core limit stays at 1, the one value at which the kernel does not hand a crashed process to
+        # the host's crash handler, which runs outside, as root. Zero does not stop it.
+        "setrlimit": ordered([[argument(0)], [(jeq, 0, 1, resource.RLIMIT_CORE), (ret, 0, 0, refuse)],
+                              [(ret, 0, 0, allow)]]),
+        "prlimit64": ordered([[argument(1)], [(jeq, 1, 0, resource.RLIMIT_CORE), (ret, 0, 0, allow)],
+                              # Only asking for it passes no new value: both halves of that pointer are zero.
+                              [argument(2), (jeq, 1, 0, 0), (ret, 0, 0, refuse)],
+                              [(ld, 0, 0, 36), (jeq, 1, 0, 0), (ret, 0, 0, refuse)], [(ret, 0, 0, allow)]]),
         "personality": ordered([[argument(0)], among((0, 0xFFFFFFFF), refuse), [(ret, 0, 0, allow)]]),
     }
     steps = [(ld, 0, 0, 4), (jeq, 1, 0, arch), (ret, 0, 0, kill), (ld, 0, 0, 0)]
@@ -455,7 +484,7 @@ def verify(config):
             raise Refused(f"the {name} namespace is the host's")
     if {name for name in os.listdir("/proc") if not name.isdigit()} - {"self", "thread-self", "net", "mounts"}:
         raise Refused("/proc shows more than processes")
-    if set(filter(str.isdigit, os.listdir("/proc"))) != {"1", str(os.getpid())}:
+    if set(filter(str.isdigit, os.listdir("/proc"))) != {str(os.getpid())}:
         raise Refused("other processes are visible")
     with open("/proc/self/net/route", encoding="ascii") as file:
         if len(file.readlines()) > 1:
@@ -464,17 +493,12 @@ def verify(config):
     if set(os.listdir("/")) - expected:
         raise Refused("the root holds more than was put there")
     allowed = {*config["mounts"], "/", "/proc", "/work", "/tmp", "/dev/shm", *("/dev/" + name for name in DEVICES)}
-    writable = {"/proc", "/work", "/tmp", "/dev/shm"}
-    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as file:
-        for line in file:
-            point, options = line.split(" ")[4:6]
-            point = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), point)
-            below = any(point.startswith(top + "/") for top in config["mounts"])
-            if point not in allowed and not below:
-                raise Refused(f"an unexpected mount at {point}")
-            options = options.split(",")
-            if "nosuid" not in options or (point not in writable and "ro" not in options):
-                raise Refused(f"the mount at {point} is not restricted")
+    writable = {"/work", "/tmp", "/dev/shm"}
+    for point, options in mounted():
+        if point not in allowed and not any(point.startswith(top + "/") for top in config["mounts"]):
+            raise Refused(f"an unexpected mount at {point}")
+        if "nosuid" not in options or (point not in writable and "ro" not in options):
+            raise Refused(f"the mount at {point} is not restricted")
     if set(map(int, os.listdir("/proc/self/fd"))) - {0, 1, 2, config["ready"]} - unlisted():
         raise Refused("a descriptor would be inherited")
     for name, attempt in (("unshare", lambda: libc().unshare(ctypes.c_int(NAMESPACES["user"]))),
@@ -510,6 +534,7 @@ def become(config, ready):
             signal.signal(number, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_SETMASK, ())
     os.umask(0o022)
+    os.nice(10)
     limits(config["seconds"])
     drop()
     restrict()
@@ -612,6 +637,8 @@ def first(config, report, lifeline, pack, meminfo):
     os.close(ready)
     # To see into the program's processes, whatever they do to hide.
     drop([CAP_SYS_PTRACE])
+    # A change of capabilities can undo this.
+    call("hiding the first process", libc().prctl, PR_SET_DUMPABLE, 0, 0, 0, 0)
     if failure := os.read(failed, 4096):
         raise Refused(failure.decode("utf-8", "replace"))
     started = time.monotonic()
@@ -764,6 +791,9 @@ class Sandbox:
         shell = self.tools.get("sh") or self.tools.get("bash")
         if not shell:
             return Available(False, "no shell to test the sandbox with")
+        for source in self.mounts()[0]:
+            if any(overlap(os.path.realpath(source), private) for private in self.private):
+                return Available(False, f"{source} holds a private directory of the reviewer")
         result = self.start([shell, "-c", "exit 7"], None, {}, 10)
         if result["status"] == "exited" and result["exit"] == 7:
             return Available(True, "")
@@ -946,6 +976,8 @@ class Sandbox:
                             waiting.unregister(key.fileobj)
                         elif key.fileobj == report_in:
                             report += data
+                            if b"started" in report and not stopped:
+                                deadline = time.monotonic() + seconds + 5
                         else:
                             streams[key.fileobj].add(data)
                     if not stopped and sum(kept.size for kept in streams.values()) > MAX_OUTPUT_BYTES:
@@ -1028,8 +1060,9 @@ class Tool:
         seconds = min(arguments.get("seconds", 20), int(self.left))
         result = self.sandbox.run(arguments["language"], arguments["code"], arguments.get("tree", "head"),
                                   seconds=seconds)
+        # A refusal costs a run too: a tree can be built to take long and then fail.
+        self.runs -= 1
         if result["status"] != "refused":
-            self.runs -= 1
             # Charged in full when the run never said how long it took.
             self.left -= seconds if result["seconds"] is None else result["seconds"]
         budget = ANSWER_BYTES - 1024
