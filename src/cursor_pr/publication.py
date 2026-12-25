@@ -12,7 +12,7 @@ import time
 from collections import Counter
 from .scanners import fence
 from .credentials import durable_private_file, private_file
-from . import auto_delta, claims, contracts, drift, f1, failures, history, history_signals, more_findings, providers, receipt, scanners, security, setting_references, severity, visual
+from . import auto_delta, claims, contracts, deep, drift, f1, failures, history, history_signals, more_findings, providers, receipt, scanners, security, setting_references, severity, visual
 from .fitting import USED
 from .comment import FORGE_COMMENT_BYTES, bounded_findings, comment_text, evidence, finding_line, fit_comment_rows, fit_section, fit_tier_comment, guidance_rows, omission_notice, policy_rows, proposed_section, rejection_rows, render_publication, shortened_finding, size_of, verification_line, walkthrough_section
 from .discovery import DROPPED_COMMANDS, help_text
@@ -97,7 +97,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     if explain_dropped:
         request = report.get("diagnostic_request")
         intro.append(f"Rejection details for request {request}." if request is not None else "Rejection details.")
-    if tier == "f1":
+    if tier == "f1" and report.get("provider") == "claude":
+        body.extend(deep.summary(report))
+    elif tier == "f1":
         body.append("Assay F1: General and Contracts, with no input-token budget. "
                     "Static scanners and CI reports are not part of Assay F1.")
         for row in report.get("passes", ()):
@@ -157,13 +159,15 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     items = [(finding_id(issue), row) for issue, row in zip(past_cap, all_more_rows) if row is not None]
     more_rows = [row for _, row in items]
     held = {}  # How many of them the posted rendering's section holds.
-    cap = report.get("max_findings", len(capped))
+    # A Claude F1 review lists by worth as well as by count, and says so in its own words.
+    cap = report.get("more_findings") or report.get("max_findings", len(capped))
     findings = [finding_line(issue, withheld=withheld) for issue in capped]
     # In the header, which every shortened form of the comment keeps, even one with no room for the section.
     # The retry keys hold a digest of every finding past the cap instead: what the forge refused can differ.
     past_header = [more_findings.pointer(len(more_rows), cap)] if more_rows else []
     if refused_more := len(all_more_rows) - len(more_rows):
-        past_header.append(f"{refused_more} more finding{'s' if refused_more > 1 else ''} past the cap left out: "
+        beyond = cap if isinstance(cap, str) else "past the cap"  # Without the number: the line before it has it.
+        past_header.append(f"{refused_more} more finding{'s' if refused_more > 1 else ''} {beyond} left out: "
                            "they could not be cleared for publication.")
     # Only the findings within the cap: the section is the one place a finding past the cap appears in the
     # summary, and only with the rows the forge helper accepted (see screen_past_cap).
