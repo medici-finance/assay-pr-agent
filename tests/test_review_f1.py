@@ -1495,6 +1495,16 @@ class F1Tests(unittest.TestCase):
                                "--head", self.git("rev-parse", "HEAD"), "--compact"],
                               input=requests[1], capture_output=True, check=True)
         self.assertEqual(json.loads(done.stdout)["result"]["content"][0]["text"], read)
+        # Without it a page keeps to 100 lines, which is what the Codex passes were measured with.
+        for options, limit in ((), 100), (("--compact",), 400):
+            done = subprocess.run([sys.executable, "-I", f1_navigator.__file__, "--repo", str(self.repo), "--base",
+                                   self.base, "--head", self.git("rev-parse", "HEAD"), *options],
+                                  input=b"".join(json.dumps(
+                                      {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                                          "name": "read", "arguments": {"path": "x.py", "limit": size}}}
+                                  ).encode() + b"\n" for size in (limit, limit + 1)), capture_output=True, check=True)
+            self.assertEqual([bool(json.loads(line)["result"].get("isError")) for line in done.stdout.splitlines()],
+                             [False, True])
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

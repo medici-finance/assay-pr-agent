@@ -29,8 +29,9 @@ SHAPE_SECONDS = 600
 MAX_SHAPE_ROWS = 1_000_000
 # Receipts kept waiting for their confirmation. The server confirms each page right after sending it.
 PENDING_RECEIPTS = 16
-# Lines one page of a file or a diff holds: by default, and at most.
+# Lines one page of a file or a diff holds: by default, at most when the server answers in JSON rows, and at most.
 PAGE_LINES = 50
+JSON_PAGE_LINES = 100
 MAX_PAGE_LINES = 400
 # Receipts counted for one pass. The server writes no more, and the parent reads no more, nor more than
 # a few lines for each or longer lines than a receipt needs, so the replay's input stays bounded.
@@ -659,6 +660,8 @@ def main():
     parser.add_argument("--patch-base")
     parser.add_argument("--compact", action="store_true", help="answer with numbered lines instead of JSON rows")
     args=parser.parse_args()
+    if not args.compact:
+        LINES["limit"]["maximum"] = JSON_PAGE_LINES
     with tempfile.TemporaryDirectory(prefix="pr-navigator-") as scratch, closing(
             Navigator(args.repo, args.base, args.head, scratch, args.target_repo, args.patch_base)) as nav:
         serve(nav, sys.stdin.buffer, sys.stdout, args.diff_log, args.compact)
