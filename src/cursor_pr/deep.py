@@ -133,7 +133,8 @@ def one_line(text):
 
 
 def shown_name(name):
-    return one_line(name).replace("\n", "\\n")
+    """A file name for a prompt: it stays on its line and cannot close the block it is in."""
+    return MARKER.sub("&lt;", one_line(name).replace("\n", "\\n"))
 
 
 def quoted(text, limit=None):
