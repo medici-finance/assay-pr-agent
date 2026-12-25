@@ -30,16 +30,21 @@ def plural(count, noun, many=None):
     return f"{count} {noun if count == 1 else many or noun + 's'}"
 
 
+def beyond(cap):
+    """What sets these findings apart from the listed ones: the cap, a number, or the caller's own words for it."""
+    return cap if isinstance(cap, str) else f"past the {cap}-finding cap"
+
+
 def pointer(count, cap):
     """The line a summary always keeps, even when it has no room for the section: where the findings past the
     cap are."""
-    return (f"{plural(count, 'more finding')} past the {cap}-finding cap "
+    return (f"{plural(count, 'more finding')} {beyond(cap)} "
             f"{'follows' if count == 1 else 'follow'} the others, in this comment or in follow-up comments.")
 
 
 def section(rows, cap, shown):
     """The section's lines with the first `shown` rows and a pointer to the follow-up comments for the rest."""
-    lines = ["", f"<details><summary>{TITLE}: {len(rows)} past the {cap}-finding cap</summary>", "", *rows[:shown]]
+    lines = ["", f"<details><summary>{TITLE}: {len(rows)} {beyond(cap)}</summary>", "", *rows[:shown]]
     if left := len(rows) - shown:
         lines.append(f"{plural(left, 'more finding')} in the follow-up comments below (at most {MAX_FOLLOW_UPS}; "
                      "the last counts any they cannot hold).")
@@ -84,7 +89,7 @@ def follow_up_chunks(heading, rows, *, first, total, cap, limit=MAX_FOLLOW_UPS):
     for index, chunk in enumerate(chunks, 1):
         last = number + len(chunk) - 1
         lines = [f"{heading}, continued ({index} of {len(chunks)})",
-                 f"{TITLE} {number} to {last} of the {total} past the {cap}-finding cap, continued from the summary.",
+                 f"{TITLE} {number} to {last} of the {total} {beyond(cap)}, continued from the summary.",
                  "", *chunk]
         if withheld and index == len(chunks):
             lines += ["", f"{plural(withheld, 'more finding')} not posted: past the limit of {MAX_FOLLOW_UPS} "

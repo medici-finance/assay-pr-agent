@@ -20,8 +20,9 @@ from .login import login_directory, login_env
 
 FIELDS = (
     {"name": "REVIEW_F1_ENABLED", "section": "Timing and limits", "label": "Enable /review-f1",
-     "help": "Two independent General and Contracts passes can read the frozen repository without an input-token "
-             "budget. Requires a Codex subscription login and no monthly input allowance.",
+     "help": "Independent review passes can read the frozen repository without an input-token budget: two with Codex; "
+             "with Claude three for each part of the diff, then a check of every finding. Requires a Codex or Claude "
+             "subscription login and no monthly input allowance.",
      "kind": "choice", "default": "0", "choices": (("0", "No"), ("1", "Yes"))},
     {"name": "REVIEW_MAX_INPUT_TOKENS", "section": "Timing and limits", "label": "Maximum input tokens per review",
      "help": "Reviews whose estimated prompt exceeds this many tokens are skipped as over-budget.",
@@ -70,7 +71,8 @@ FIELDS = (
     {"name": "REVIEW_PROVIDER", "section": "Review provider", "label": "Review provider", "wizard": True,
      "help": "Switching provider needs a sign-in or an API key, so change it in the setup wizard."},
     {"name": "REVIEW_MODEL", "section": "Review provider", "label": "Model", "kind": "text", "default": "auto",
-     "help": "A model the selected provider offers. auto uses its default model."},
+     "help": "A model the selected provider offers. auto uses its default model. The upkeep pass of a Claude "
+             "/review-f1 keeps its own model."},
     {"name": "REVIEW_CURSOR_TEAM_ID", "section": "Review provider", "label": "Cursor billing team", "kind": "text",
      "when": "cursor", "help": "The team that pays for reviews, chosen from the account's teams where they can be read. "
              "Leave blank for personal scope or a single team."},

@@ -408,7 +408,7 @@ def parser():
     p.add_argument("--path", action="append", default=[], help="Limit review to an exact changed path; repeatable")
     review_mode = p.add_mutually_exclusive_group()
     review_mode.add_argument("--f1", action="store_true",
-                             help="Run opt-in Assay F1 General and Contracts passes with the frozen Git navigator")
+                             help="Run the opt-in Assay F1 review: Codex or Claude passes with the frozen Git navigator")
     review_mode.add_argument("--visual", action="store_true",
                              help="Map where the diff is worth reading and explain the change, instead of hunting for issues")
     review_mode.add_argument("--security", action="store_true",
