@@ -1452,6 +1452,45 @@ class F1Tests(unittest.TestCase):
             with patch.object(f1_navigator.threading, "Timer", Late):
                 self.assertFalse(nav.blob_binary(nav.trees["head"], "x.py"))
 
+    def test_compact_pages_number_every_line_and_keep_the_receipts(self):
+        """--compact answers with numbered lines: no text in a file can pass for a line of its own, the diff log
+        is the one the JSON pages leave, and a page holds up to 400 lines, 50 unless asked."""
+        self.git("checkout", "--", "x.py")
+        rows = "".join(f"row {n}\n" for n in range(1, 451))
+        # A carriage return, a line separator and a row that copies the page's own last line.
+        (self.repo / "x.py").write_bytes(("a\tb\rfake\u2028fake\nend of file\n" + "w" * 800 + "\n" + rows).encode())
+        self.git("commit", "-qam", "many lines")
+        log = {}
+
+        def ask(name, **arguments):
+            return json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": name, "arguments": arguments}}).encode() + b"\n"
+        requests = [ask("diff", path="x.py", limit=400), ask("read", path="x.py", limit=3),
+                    ask("read", path="x.py", start_line=4), ask("list_changed"), ask("read", path="gone.py"),
+                    ask("read", path="x.py", limit=401)]
+        for compact in (False, True):
+            log[compact] = self.root / f"log-{compact}"
+            out = io.StringIO()
+            with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                           self.tmp.name)) as nav:
+                f1_navigator.serve(nav, requests, out, log[compact], compact)
+            replies = [json.loads(line)["result"] for line in out.getvalue().splitlines()]
+        receipts = {key: [json.loads(line) for line in path.read_text().splitlines() if line] for key, path in log.items()}
+        for row in (*receipts[False], *receipts[True]):  # Each receipt has an id of its own.
+            row.pop("id", None)
+            row.pop("confirm", None)
+        self.assertEqual(receipts[False], receipts[True])
+        self.assertEqual([row["isError"] for row in replies], [False] * 4 + [True] * 2)
+        diff, read, rest, changed = (row["content"][0]["text"] for row in replies[:4])
+        self.assertEqual(read.splitlines(), ['"x.py" at head', "1: a\tb\\rfake\\u2028fake", "2: end of file",
+                                             "3: " + "w" * 768 + " [next_column 769]", "continues at start_line 4"])
+        self.assertEqual((len(rest.splitlines()), rest.splitlines()[-1]), (52, "continues at start_line 54"))
+        self.assertEqual(len(diff.splitlines()), 402)
+        self.assertIn('"x.py" at diff_base...head (patch line|base line|head line: text)', diff.splitlines()[0])
+        self.assertIn("6|1|: -old", diff.splitlines())
+        self.assertIn("8||2: +end of file", diff.splitlines())
+        self.assertEqual(json.loads(changed)["total"], 1)
+
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")
         self.assertEqual(field["default"], "0")

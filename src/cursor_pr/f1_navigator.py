@@ -29,6 +29,9 @@ SHAPE_SECONDS = 600
 MAX_SHAPE_ROWS = 1_000_000
 # Receipts kept waiting for their confirmation. The server confirms each page right after sending it.
 PENDING_RECEIPTS = 16
+# Lines one page of a file or a diff holds: by default, and at most.
+PAGE_LINES = 50
+MAX_PAGE_LINES = 400
 # Receipts counted for one pass. The server writes no more, and the parent reads no more, nor more than
 # a few lines for each or longer lines than a receipt needs, so the replay's input stays bounded.
 MAX_RECEIPTS = 10_000
@@ -77,7 +80,7 @@ def integer(description, minimum, maximum):
 PAGE = {"offset": integer("Number of results to skip. Defaults to zero.", 0, 2147483647),
         "limit": integer("Maximum results in this page. Defaults to 40.", 1, 100)}
 LINES = {"start_line": integer("First line in this file or patch, starting at 1.", 1, 2147483647),
-         "limit": integer("Maximum lines in this page. Defaults to 50.", 1, 100),
+         "limit": integer(f"Maximum lines in this page. Defaults to {PAGE_LINES}.", 1, MAX_PAGE_LINES),
          "column": integer("First byte of each line to display, starting at 1. Use next_column to read long lines.", 1, 2147483647)}
 PATH = {"type": "string", "description": "Exact repository-relative path, as the tools show it. No pathspecs or "
         "globs. A path with a backslash or with bytes that are not UTF-8 is shown escaped: \\\\ for a "
@@ -508,7 +511,7 @@ class Navigator:
 
     def lines(self, name, args):
         path, tree = args["path"], self.trees[args.get("tree", "head")]
-        first, limit, column = args.get("start_line", 1), args.get("limit", 50), args.get("column", 1)
+        first, limit, column = args.get("start_line", 1), args.get("limit", PAGE_LINES), args.get("column", 1)
         key = (name, path, tree, column)
         # Keep at most one stream. Normal successive pages resume at the buffered row.
         # Reopen before the Git reader's wall timeout, or for a backward seek/different file.
@@ -591,6 +594,28 @@ class Navigator:
         return self.lines(name,args)
 
 
+def compact(name, value):
+    """A page as numbered lines rather than one JSON object a line: the same facts in about half the tokens.
+    Every source line starts with its own number, so text in it cannot pass for another line or a field."""
+    if name in ("read", "diff"):
+        rows = []
+        for row in value["rows"]:
+            if name == "read":
+                number = str(row["line"])
+            else:
+                number = f"{row['line']}|{row.get('base_line', '')}|{row.get('head_line', '')}"
+            more = f" [next_column {row['next_column']}]" if "next_column" in row else ""
+            # A bare carriage return or another line separator would start a line without a number.
+            rows.append(f"{number}: " + "".join(char if char == "\t" or char.isprintable() else repr(char)[1:-1]
+                                               for char in row["text"]) + more)
+        head = f"{json.dumps(value['path'])} at {value['tree']}"
+        if name == "diff":
+            head += " (patch line|base line|head line: text)"
+        end = value["next_start_line"]
+        return "\n".join([head, *rows, "end of file" if end is None else f"continues at start_line {end}"])
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
 def reply(navigator, msg):
     if not isinstance(msg,dict) or msg.get("jsonrpc") != "2.0":
         return {"jsonrpc":"2.0","id":None,"error":{"code":-32600,"message":"Invalid request"}}
@@ -627,10 +652,11 @@ def main():
     parser.add_argument("--diff-log")
     parser.add_argument("--target-repo")
     parser.add_argument("--patch-base")
+    parser.add_argument("--compact", action="store_true", help="answer with numbered lines instead of JSON rows")
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pr-navigator-") as scratch, closing(
             Navigator(args.repo, args.base, args.head, scratch, args.target_repo, args.patch_base)) as nav:
-        serve(nav, sys.stdin.buffer, sys.stdout, args.diff_log)
+        serve(nav, sys.stdin.buffer, sys.stdout, args.diff_log, args.compact)
 
 
 class DiffProgress:
@@ -672,12 +698,12 @@ def credit(progress, changed, rows, column):
 
 
 def served(nav, path, receipt):
-    """Keep the added head lines a page delivered, at most 100 a page, so the receipt cap bounds them
+    """Keep the added head lines a page delivered, at most MAX_PAGE_LINES a page, so the receipt cap bounds them
     (four bytes each). Only a diff too large to shape is ever cited from them."""
     added = receipt.get("added")
     if isinstance(added, list):
         nav.served_heads.setdefault(path, array.array("I")).extend(
-            line for line in added[:100] if type(line) is int and 0 < line < 2 ** 32)
+            line for line in added[:MAX_PAGE_LINES] if type(line) is int and 0 < line < 2 ** 32)
 
 
 def coverage(nav, receipts, seconds=SHAPE_SECONDS):
@@ -749,7 +775,7 @@ def receipts(lines):
                 del pending[next(iter(pending))]
 
 
-def serve(nav, requests, output, diff_log):
+def serve(nav, requests, output, diff_log, compact_pages=False):
     # Two phases for each diff page: a pending receipt is written before the response is sent and
     # confirmed only after the response has been flushed. A server stopped in between leaves the page
     # pending, which counts as unread. Coverage is computed from the confirmed receipts afterwards,
@@ -784,6 +810,9 @@ def serve(nav, requests, output, diff_log):
                                          and row["text"].startswith("+")]}
                     with open(diff_log, "a", encoding="utf-8") as log:
                         log.write("\n" + json.dumps(receipt) + "\n")
+        if compact_pages and (value := result.get("result", {})).get("isError") is False:
+            for part in value["content"]:
+                part["text"] = compact(message["params"]["name"], json.loads(part["text"]))
         print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
         if receipt is not None:
             with open(diff_log, "a", encoding="utf-8") as log:
