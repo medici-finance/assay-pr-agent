@@ -46,6 +46,10 @@ RECEIPTS = itertools.count()
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
+# A character of a name as spelled writes it: any that is not a surrogate, up to the last there is.
+SPELLED = re.compile(rb"\\(?:u((?!d[89a-f])[0-9a-f]{4})|U(00(?:0[1-9a-f]|10)[0-9a-f]{4}))")
+
+
 class InputError(ValueError):
     pass
 
@@ -249,6 +253,9 @@ class Navigator:
             elif (data[index:index+2] == b"\\x" and re.fullmatch(rb"[89a-f][0-9a-f]", data[index+2:index+4])):
                 raw.append(int(data[index+2:index+4], 16))
                 index += 4
+            elif (found := SPELLED.match(data, index)) and spelled(char := chr(int(found[1] or found[2], 16))) == found[0].decode():
+                raw += char.encode()
+                index = found.end()
             elif data[index:index+1] == b"\\":
                 raise InputError("Not a path as the tools show it: write a backslash as \\\\")
             else:
@@ -583,7 +590,7 @@ class Navigator:
                     text = decoder.decode(snippet, final=context_from - 1 + len(snippet) >= hit[1])
                     match = {"path":self.shown(os.fsdecode(p[0][len(tree)+1:])), "line":int(line[0]),
                              "column":int(col[0]), "text_from_column":context_from, "text":text}
-                    size += len(plain_json(match).encode()) + 1
+                    size += len(entry(match).encode()) + 1
                     if matches and size > self.page_bytes:
                         more = seen
                         break
@@ -600,7 +607,7 @@ class Navigator:
             changes, size = [], 0
             for path in self.paths[start:start+limit]:
                 change = {"path":self.shown(path),"status":self.changes[path]}
-                size += len(plain_json(change).encode()) + 1
+                size += len(entry(change).encode()) + 1
                 if changes and size > self.page_bytes:
                     break
                 changes.append(change)
@@ -611,8 +618,23 @@ class Navigator:
         return self.lines(name,args)
 
 
-def plain_json(value):
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+def spelled(name):
+    """A shown name with only characters that can be seen, and no "<": it stays on its line and closes no block of a
+    prompt. A shown name has no other \\u or \\U, so real reads it back and no two names are spelled alike."""
+    return "".join(char if char.isprintable() and char != "<" else f"\\u{ord(char):04x}" if ord(char) < 0x10000
+                   else f"\\U{ord(char):08x}" for char in name)
+
+
+def visible(text):
+    """Source text on one line. A bare carriage return or another line separator would start a line without a number.
+    An escape of the source language would read as if the file itself spelled the character out."""
+    return "".join(char if char == "\t" or char.isprintable() else f"<U+{ord(char):04X}>" for char in text)
+
+
+def entry(row):
+    """One match of a search or one changed file, for a compact page."""
+    row = dict(row, path=spelled(row["path"]), **({"text": visible(row["text"])} if "text" in row else {}))
+    return json.dumps(row, separators=(",", ":"), ensure_ascii=False)
 
 
 def numbered(name, row):
@@ -621,10 +643,7 @@ def numbered(name, row):
     if name == "diff":
         number += f"|{row.get('base_line', '')}|{row.get('head_line', '')}"
     more = f" [next_column {row['next_column']}]" if "next_column" in row else ""
-    # A bare carriage return or another line separator would start a line without a number. An escape of the
-    # source language would read as if the file itself spelled the character out.
-    return f"{number}: " + "".join(char if char == "\t" or char.isprintable() else f"<U+{ord(char):04X}>"
-                                   for char in row["text"]) + more
+    return f"{number}: {visible(row['text'])}{more}"
 
 
 def compact(name, value):
@@ -637,7 +656,9 @@ def compact(name, value):
             head += " (patch line|base line|head line: text)"
         end = value["next_start_line"]
         return "\n".join([head, *rows, "end of file" if end is None else f"continues at start_line {end}"])
-    return plain_json(value)
+    rows = "matches" if name == "search" else "changes"
+    rest = json.dumps({key: item for key, item in value.items() if key != rows}, separators=(",", ":"))
+    return f'{rest[:-1]},"{rows}":[' + ",".join(map(entry, value[rows])) + "]}"
 
 
 def compact_answer(name, answer: dict):

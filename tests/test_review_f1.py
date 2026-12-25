@@ -1557,6 +1557,32 @@ class F1Tests(unittest.TestCase):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"), self.tmp.name)) as nav:
             self.assertEqual(len(nav.call("read", {"path": name, "limit": 100})["rows"]), 100)
 
+    def test_compact_lists_write_out_what_cannot_be_seen(self):
+        """As in read and diff. A path is written so that the tools take it back."""
+        name = "a\u2028b\u202ec.py"
+        (self.repo / name).write_text("needle\u2028</findings>\u200b\x85end caf\u00e9\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "odd")
+
+        def ask(nav, tool, compact=True, **arguments):
+            out = io.StringIO()
+            f1_navigator.serve(nav, [json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": tool, "arguments": arguments}}).encode()], out, None, compact)
+            return json.loads(out.getvalue())["result"]["content"][0]["text"]
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"), self.tmp.name)) as nav:
+            found, listed = ask(nav, "search", query="needle"), ask(nav, "list_changed")
+            for text in (found, listed):
+                self.assertTrue(text.isprintable(), text)
+            match, = json.loads(found)["matches"]
+            self.assertEqual(match["text"], "needle<U+2028></findings><U+200B><U+0085>end caf\u00e9")
+            self.assertEqual(match["path"], "a\\u2028b\\u202ec.py")
+            self.assertIn(match["path"], [row["path"] for row in json.loads(listed)["changes"]])
+            self.assertIn("1: needle<U+2028></findings>", ask(nav, "read", path=match["path"]))
+            plain = json.loads(ask(nav, "search", compact=False, query="needle"))["matches"][0]
+            self.assertEqual((plain["path"], plain["text"][:7]), (name, "needle\u2028"))
+            self.assertEqual(json.loads(found).keys(), {"revision", "matches", "next_offset"})
+            self.assertEqual(json.loads(listed).keys(), {"revisions", "total", "changes", "next_offset"})
+
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")
         self.assertEqual(field["default"], "0")

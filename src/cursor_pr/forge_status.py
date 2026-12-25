@@ -130,7 +130,8 @@ def limit_note(value):
     marked = (f"the listed model findings only; the other {past} have none" if value.get("more_findings") else
               f"the model findings within the cap only; the {past} past it have none")
     note = (f"\n\nAnnotations mark {marked}. "
-            "The JSON report and the SARIF log list every finding.")
+            + ("The JSON report lists every finding." if value.get("tier") == "f1" else  # --f1 takes no --sarif.
+               "The JSON report and the SARIF log list every finding."))
     follow_ups = value.get("follow_ups")
     if isinstance(follow_ups, dict) and type(left := follow_ups.get("not_posted")) is int and left > 0:
         note += (f" {left} of them {'were' if left > 1 else 'was'} not posted in any comment: the review comment "
