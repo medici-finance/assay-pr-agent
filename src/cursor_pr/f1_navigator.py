@@ -621,8 +621,9 @@ def numbered(name, row):
     if name == "diff":
         number += f"|{row.get('base_line', '')}|{row.get('head_line', '')}"
     more = f" [next_column {row['next_column']}]" if "next_column" in row else ""
-    # A bare carriage return or another line separator would start a line without a number.
-    return f"{number}: " + "".join(char if char == "\t" or char.isprintable() else repr(char)[1:-1]
+    # A bare carriage return or another line separator would start a line without a number. An escape of the
+    # source language would read as if the file itself spelled the character out.
+    return f"{number}: " + "".join(char if char == "\t" or char.isprintable() else f"<U+{ord(char):04X}>"
                                    for char in row["text"]) + more
 
 

@@ -128,8 +128,8 @@ MARKER = re.compile(r"<(?=\s*/?\s*(?:pull_request|diff|findings)\b)", re.IGNOREC
 
 
 def one_line(text):
-    """The text with each character that would start another line, other than a newline, written out."""
-    return LINE_BREAK.sub(lambda found: repr(found[0])[1:-1], text)
+    """The text with each character that would start another line, other than a newline, written out as in a compact page."""
+    return LINE_BREAK.sub(lambda found: f"<U+{ord(found[0]):04X}>", text)
 
 
 def shown_name(name):
@@ -158,18 +158,23 @@ def patch_rows(navigator, path):
 
 # The rows of a diff that are no line of a file but belong in the prompt.
 HEADINGS = ("@@", "old mode ", "new mode ", "new file mode ", "deleted file mode ", "\\ No newline")
+CUT = " [cut here: read shows the rest of this line]"
 
 
-def render(rows):
+def render(rows, whole=True):
     """A diff as text, each line after its head line number. A line of the change starts with that number or with
     spaces, so nothing in it can pass for a file heading, a hunk header or the end of the diff."""
     out = []
     for row in rows:
         text = one_line(row["text"][:ROW_CHARS])
+        if "next_column" in row or len(row["text"]) > ROW_CHARS:
+            text += CUT
         if "head_line" in row or "base_line" in row:
             out.append(f"{row.get('head_line', '')!s:>5} {text}")
         elif text.startswith(HEADINGS) and text != "new file mode 100644":  # An ordinary file: its status says it all.
             out.append(text)
+    if not whole:
+        out.append(f"(only the first {MAX_DIFF_ROWS} lines of this diff are shown: diff has the rest)")
     return "\n".join(out)
 
 
@@ -216,7 +221,7 @@ def split(navigator, cap=PART_TOKENS):
             lines = [row["head_line"] for row in rows if "head_line" in row and row["text"].startswith("+")]
             for first in range(0, len(lines), f1_navigator.MAX_PAGE_LINES):
                 f1_navigator.served(navigator, path, {"added": lines[first:first + f1_navigator.MAX_PAGE_LINES]})
-        items.append((path, navigator.shown(path), navigator.changes[path], render(rows)))
+        items.append((path, navigator.shown(path), navigator.changes[path], render(rows, whole)))
     parts, current, size = result.parts, [], 0
     for path, name, status, text in items:
         weight = max(len(text) / 4, 1)

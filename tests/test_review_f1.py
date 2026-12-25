@@ -1482,7 +1482,7 @@ class F1Tests(unittest.TestCase):
         self.assertEqual(receipts[False], receipts[True])
         self.assertEqual([row["isError"] for row in replies], [False] * 4 + [True] * 2)
         diff, read, rest, changed = (row["content"][0]["text"] for row in replies[:4])
-        self.assertEqual(read.splitlines(), ['"x.py" at head', "1: a\tb\\rfake\\u2028fake", "2: end of file",
+        self.assertEqual(read.splitlines(), ['"x.py" at head', "1: a\tb<U+000D>fake<U+2028>fake", "2: end of file",
                                              "3: " + "w" * 768 + " [next_column 769]", "continues at start_line 4"])
         self.assertEqual((len(rest.splitlines()), rest.splitlines()[-1]), (52, "continues at start_line 54"))
         self.assertEqual(len(diff.splitlines()), 402)
