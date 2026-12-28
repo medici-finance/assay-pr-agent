@@ -963,12 +963,19 @@ class DeepTests(unittest.TestCase):
         self.assertEqual(seen[1][0], failures.PROVIDER_RATE_LIMITED)
 
     def test_an_answer_in_the_result_text_is_read(self):
-        self.plan(defect=[finding("Breaks.")], text="Here it is: ANSWER")
-        self.assertEqual([row["message"] for row in self.call()[1]["findings"]], ["Breaks."])
+        for text in ("ANSWER", "```json\nANSWER\n```", "```json \r\nANSWER```"):
+            with self.subTest(text), patch.object(deep, "ATTEMPTS", 1):
+                self.plan(defect=[finding("Breaks.")], text=text)
+                report = self.call()[1]
+                self.assertEqual((report["state"], [row["message"] for row in report["findings"]]), ("reviewed", ["Breaks."]))
 
     def test_an_unusable_answer_is_a_failure_and_not_an_empty_review(self):
-        for text in ("I found nothing.", "{not json}", '{"findings": "none"}', '{"other": []}', "[]"):
-            with self.subTest(text), patch.object(deep, "ATTEMPTS", 1):
+        example = json.dumps({"findings": [finding("What is wrong.")]})
+        for text in ("I found nothing.", "{not json}", '{"findings": "none"}', '{"other": []}', "[]", '[{"findings": []}]',
+                     'I could not read the diff. An answer would look like {"findings": []}',
+                     "I could not read the diff. An answer would look like " + example,
+                     '{"findings": [], "error": "I could not read the diff"}', "[" * 100_000):
+            with self.subTest(text[:80]), patch.object(deep, "ATTEMPTS", 1):
                 self.plan(text=text)
                 report = self.call()[1]
                 self.assertEqual((report["state"], report["omitted"]), ("model-unavailable", ["x.py"]))
