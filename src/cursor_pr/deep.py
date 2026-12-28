@@ -362,20 +362,13 @@ class Answer:
 
 
 def written_answer(text):
-    """The answer of a call that wrote it as text: the whole text, in a code fence or not, or an object with something
-    around it. An empty list there is no answer: it can be an example in an explanation of why there is none."""
+    """The answer of a call that wrote it as text: the whole text, in a code fence or not, and nothing but its findings.
+    An object among other words, or with other fields, can be an example or an explanation of why there is no answer."""
     try:
         answer = json.loads(text.removeprefix("```").removeprefix("json").removesuffix("```"))
-        if isinstance(answer, dict):
-            return answer
-    except ValueError:
-        pass
-    found = re.search(r"\{.*\}", text, re.DOTALL)
-    try:
-        answer = json.loads(found[0]) if found else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
-    return answer if isinstance(answer, dict) and answer.get("findings") else None
+    return answer if isinstance(answer, dict) and set(answer) == {"findings"} else None
 
 
 def read_answer(events, status, model, tools, late=None):
