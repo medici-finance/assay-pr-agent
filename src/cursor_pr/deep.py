@@ -7,7 +7,7 @@ A checking pass then tries to prove each finding wrong, corrects its severity an
 the answer schemas and the way a diff is split were measured together: change one only with a new measurement."""
 from collections import Counter, deque
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
 from functools import partial
@@ -15,6 +15,7 @@ from itertools import groupby
 import json
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import re
 import secrets
 import subprocess
@@ -100,8 +101,8 @@ CHECK_OPTIONS = ()
 # Files that are listed but never put in a prompt. Binary files are left out as well.
 SKIP = re.compile(
     r"(^|/)([^/]*\.(lock|lockfile)|(package-lock|packages\.lock|npm-shrinkwrap)\.json|(pnpm|conda)-lock\.ya?ml|bun\.lockb"
-    r"|\.terraform\.lock\.hcl|(Package|Cartfile)\.resolved|go(\.work)?\.sum)$"
-    r"|\.min\.(js|css)$|\.(map|svg|snap|ipynb)$|(^|/)(dist|vendor|node_modules)/")
+    r"|\.terraform\.lock\.hcl|(Package|Cartfile)\.resolved|go(\.work)?\.sum)\Z"  # A name can end in a line break, and $ would match before it.
+    r"|\.min\.(js|css)\Z|\.(map|svg|snap|ipynb)\Z|(^|/)(dist|vendor|node_modules)/")
 PART_TOKENS = 20_000  # At four characters a token.
 MAX_DIFF_ROWS = 12_000  # A longer diff is cut there, and its file does not count as opened.
 ROW_CHARS = 600  # A longer line is cut there, or where the navigator cut it (ROW_BYTES). The report names its file, which still counts as opened.
@@ -455,7 +456,7 @@ def run_jobs(args, jobs, scratch, env, until, before_call):
     """Make every job's call, at most PARALLEL at once, and a failed one once more. Everything but the call itself
     runs in this thread: the check before each call and the report. Whatever ends this function
     early, a refused check or a stop signal, also ends the calls that are still running."""
-    waiting, running = deque(jobs), {}
+    waiting, running, finished = deque(jobs), {}, SimpleQueue()  # The calls in the order in which they ended.
     refusals = dict.fromkeys((job.row["model"] for job in jobs), 0)  # In a row, with no answer in between.
     read_fd, life = os.pipe()
     pool = ThreadPoolExecutor(PARALLEL)
@@ -474,18 +475,22 @@ def run_jobs(args, jobs, scratch, env, until, before_call):
                     if not job.attempts:
                         job.row.update(state="failed", reason=OUT_OF_TIME)
                     continue
-                running[pool.submit(call, job, scratch, env, min(job.seconds, left), read_fd)] = job
+                started = pool.submit(call, job, scratch, env, min(job.seconds, left), read_fd)
+                running[started] = job
+                started.add_done_callback(finished.put)
             if not running:
                 break
-            for ended in wait(running, return_when=FIRST_COMPLETED).done:
+            ended = finished.get()
+            while ended:  # Every call that has ended by now counts before the next one starts.
                 job = running.pop(ended)
                 if settle(args, job, ended):
                     refusals[job.row["model"]] = 0
-                    continue
-                refused = failures.classify(job.failure)[0] in (failures.PROVIDER_AUTH, failures.PROVIDER_QUOTA)
-                refusals[job.row["model"]] += refused
-                if job.attempts < ATTEMPTS:
-                    waiting.appendleft(job) if refused else waiting.append(job)
+                else:
+                    refused = failures.classify(job.failure)[0] in (failures.PROVIDER_AUTH, failures.PROVIDER_QUOTA)
+                    refusals[job.row["model"]] += refused
+                    if job.attempts < ATTEMPTS:
+                        waiting.appendleft(job) if refused else waiting.append(job)
+                ended = None if finished.empty() else finished.get()
     finally:
         os.close(life)
         pool.shutdown(cancel_futures=True)

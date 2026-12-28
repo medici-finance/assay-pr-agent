@@ -338,6 +338,8 @@ class DeepTests(unittest.TestCase):
 
     def test_a_change_of_left_out_files_only_calls_no_model(self):
         self.git("checkout", "-q", self.base)
+        for name in ("source.lock\n", "app.min.js\n", "icon.svg\n"):  # Another file, with a line break in its name.
+            self.assertFalse(deep.SKIP.search(name), name)
         self.commit(**{"package-lock.json": "{1}\n"})
         code, report = self.call()
         self.assertEqual((code, report["state"], report["omitted"]), (0, "empty", ["package-lock.json"]))
@@ -910,6 +912,38 @@ class DeepTests(unittest.TestCase):
         self.assertEqual(run(quota, other, None, None, None), "aabcd")
         self.assertEqual(run(quota, None, quota, None), "aabbcd")
         self.assertEqual(run(other, None, quota, quota), "abcc")
+
+    def test_calls_that_end_together_count_in_the_order_in_which_they_ended(self):
+        """An answer before two refusals does not reset their count, whichever of the calls is looked at first."""
+        for size in range(3, 7):
+            jobs = [SimpleNamespace(row={"model": "m"}, attempts=0, failure=None, seconds=900, number=number) for number in range(12)]
+            started, order, turn = [], [], threading.Condition()
+
+            def call(job, *rest):
+                with turn:  # The first calls end one after the other, the last started first.
+                    started.append(job)
+                    turn.notify_all()
+                    if job.number >= size:
+                        return False
+                    turn.wait_for(lambda: len(started) >= size and len(order) == size - 1 - job.number, 10)
+                    time.sleep(0.01)  # The call before it has returned.
+                    order.append(job)
+                    turn.notify_all()
+                return job.number == size - 1  # Only the first to end has an answer.
+
+            def settle(args, job, ended):
+                with turn:
+                    turn.wait_for(lambda: len(order) == size, 10)
+                time.sleep(0.05)  # All have ended by the time the first is looked at.
+                job.attempts, answered = job.attempts + 1, ended.result()
+                job.failure = None if answered else ReviewError("usage limit reached")
+                return answered
+            with self.subTest(size), patch.object(deep, "call", call), patch.object(deep, "settle", settle), \
+                    patch.object(deep, "PARALLEL", size), \
+                    patch.object(failures, "classify", lambda error: (failures.PROVIDER_QUOTA, "")):
+                deep.run_jobs(None, jobs, self.root, {}, time.monotonic() + 9999, lambda: None)
+                self.assertEqual([job.number for job in order], list(range(size - 1, -1, -1)))
+                self.assertEqual(len(started), size)
 
     def test_a_failure_whose_retry_succeeded_is_not_the_cause(self):
         seen, real = [], f1.run
