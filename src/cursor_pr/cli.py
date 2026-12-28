@@ -810,7 +810,8 @@ def execute_review(args, verification_resources):
     deep_limit = limit
     if tier == "max" and has_text:
         # The reserve is for planning. Verification may use any tokens left after actual prompts.
-        deep_limit = budget - (first_baseline if plans else 0) - base // 2
+        # The brief is not counted against the deep pass, which could otherwise lose a file to it.
+        deep_limit = budget - (first_baseline - tokens(brief, args.model) if plans else 0) - base // 2
         deep_pack, deep_size, _, deep_dropped = fit(
             files, checks, deep_limit, cap, focus=DEEP_FOCUS, rendered=rendered, scoped=scoped, model=args.model)
         deep_anchors = deep_pack[1]

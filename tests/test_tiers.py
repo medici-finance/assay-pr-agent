@@ -1372,6 +1372,25 @@ class TierTests(unittest.TestCase):
             self.assertIn("VALUE_499", prompt)
             self.assertEqual(engine.THOROUGH in prompt, used)
 
+    def test_the_brief_takes_no_file_from_the_deep_pass(self):
+        # One file only the deep pass can hold, in a change whose first prompt has room for the brief.
+        self.write("src/data.py", "".join(f"VALUE_{n} = {n}  # generated row\n" for n in range(3400)))
+        self.commit("add data rows")
+        files = sorted(cli.local_change(self.root, "main", "HEAD").files, key=lambda f: f.path)
+        deep = engine.tokens(engine.pack(files, [], max_findings=6, focus=cli.DEEP_FOCUS)[0])
+        with patch.object(engine, "THOROUGH", ""):
+            first = self.check("--tier", "mid", "--estimate", "--max-input-tokens", "6000")[1]["estimated_input_tokens"]
+            # The smallest limit whose budget also holds the whole change and the verification reserve.
+            start = next(n for n in range(4000, 8000) if 10 * n - first - n // 2 >= deep) - 1
+            missing = (self.check("--tier", "max", "--estimate", "--max-input-tokens", str(n))[1]["degraded"]
+                       for n in range(start, start + 20))
+            self.assertEqual(next(missing), ["src/data.py"])
+            limit = start + 1 + next(index for index, paths in enumerate(missing) if not paths)
+        # A token of difference at most: the brief's own count and its share of the joined prompt can differ by it.
+        report = self.check("--tier", "max", "--max-input-tokens", str(limit + 1))[1]
+        self.assertIn(engine.THOROUGH, self.prompts()[0][1])
+        self.assertEqual(report["degraded"], [])
+
     def test_the_brief_stays_when_there_is_no_context_to_give_way_to(self):
         with patch.object(cli.context, "assemble", side_effect=lambda names, raw, *a, **kw: (
                 "", [{"name": name, "state": "empty"} for name in names])):
