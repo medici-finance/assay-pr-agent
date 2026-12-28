@@ -426,7 +426,7 @@ class DeepTests(unittest.TestCase):
 
         def fooled(job):
             seen.append([number for number, _ in job.subject])
-            job.answer.items.extend(dict(id=number, verdict="wrong", severity="low", value=0, why="") for number in range(1000))
+            job.answer.items[:0] = [dict(id=number, verdict="wrong", severity="low", value=0, why="No.") for number in range(1000)]
             return real(job)
         with patch.object(deep, "verdicts_of", fooled):
             first, second = self.call()[1], self.call()[1]
@@ -914,32 +914,35 @@ class DeepTests(unittest.TestCase):
         self.assertEqual(run(other, None, quota, quota), "abcc")
 
     def test_calls_that_end_together_count_in_the_order_in_which_they_ended(self):
-        """An answer before two refusals does not reset their count, whichever of the calls is looked at first."""
-        for size in range(3, 7):
+        """An answer before two refusals does not reset their count."""
+        for size in range(4, 7):
             jobs = [SimpleNamespace(row={"model": "m"}, attempts=0, failure=None, seconds=900, number=number) for number in range(12)]
-            started, order, turn = [], [], threading.Condition()
+            started, order, counted, turn = [], [], [], threading.Condition()
+
+            class Finished(deep.SimpleQueue):
+                def put(self, ended):
+                    super().put(ended)
+                    with turn:
+                        counted.append(ended)
+                        turn.notify_all()
 
             def call(job, *rest):
                 with turn:  # The first calls end one after the other, the last started first.
                     started.append(job)
                     turn.notify_all()
-                    if job.number >= size:
-                        return False
-                    turn.wait_for(lambda: len(started) >= size and len(order) == size - 1 - job.number, 10)
-                    time.sleep(0.01)  # The call before it has returned.
-                    order.append(job)
-                    turn.notify_all()
-                return job.number == size - 1  # Only the first to end has an answer.
+                    if job.number < size:
+                        turn.wait_for(lambda: len(started) >= size and len(counted) == size - 1 - job.number, 10)
+                        order.append(job)
+                return job.number == size - 2  # Only the second to end has an answer. The first is looked at alone.
 
             def settle(args, job, ended):
-                with turn:
-                    turn.wait_for(lambda: len(order) == size, 10)
-                time.sleep(0.05)  # All have ended by the time the first is looked at.
+                with turn:  # All have ended by the time the first is looked at.
+                    turn.wait_for(lambda: len(counted) >= size, 10)
                 job.attempts, answered = job.attempts + 1, ended.result()
                 job.failure = None if answered else ReviewError("usage limit reached")
                 return answered
             with self.subTest(size), patch.object(deep, "call", call), patch.object(deep, "settle", settle), \
-                    patch.object(deep, "PARALLEL", size), \
+                    patch.object(deep, "PARALLEL", size), patch.object(deep, "SimpleQueue", Finished), \
                     patch.object(failures, "classify", lambda error: (failures.PROVIDER_QUOTA, "")):
                 deep.run_jobs(None, jobs, self.root, {}, time.monotonic() + 9999, lambda: None)
                 self.assertEqual([job.number for job in order], list(range(size - 1, -1, -1)))
