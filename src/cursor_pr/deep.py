@@ -361,6 +361,23 @@ class Answer:
     models: list
 
 
+def written_answer(text):
+    """The answer of a call that wrote it as text: the whole text, in a code fence or not, or an object with something
+    around it. An empty list there is no answer: it can be an example in an explanation of why there is none."""
+    try:
+        answer = json.loads(text.removeprefix("```").removeprefix("json").removesuffix("```"))
+        if isinstance(answer, dict):
+            return answer
+    except ValueError:
+        pass
+    found = re.search(r"\{.*\}", text, re.DOTALL)
+    try:
+        answer = json.loads(found[0]) if found else None
+    except ValueError:
+        return None
+    return answer if isinstance(answer, dict) and answer.get("findings") else None
+
+
 def read_answer(events, status, model, tools, late=None):
     """The findings, usage and models of one finished call, from its event stream. A call that ran without its
     tools, or with any other, is refused whatever it answered: with no navigator the model answers from the prompt
@@ -405,11 +422,7 @@ def read_answer(events, status, model, tools, late=None):
                       "Claude did not complete the call" + (f" (exit status {status})" if status > 0 else ""))
     answer = result.get("structured_output")
     if answer is None:
-        found = re.search(r"\{.*\}", str(result.get("result") or ""), re.DOTALL)
-        try:
-            answer = json.loads(found[0]) if found else None
-        except ValueError:
-            pass
+        answer = written_answer(str(result.get("result") or "").strip())
     items = answer.get("findings") if isinstance(answer, dict) else None
     if not isinstance(items, list) or len(json.dumps(items)) > ANSWER_BYTES:
         raise refused("Claude did not return a usable list of findings")
