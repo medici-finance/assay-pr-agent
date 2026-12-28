@@ -415,9 +415,9 @@ class TierTests(unittest.TestCase):
         # An estimate that undercounts, so guidance takes room the real status-only prompt needs.
         with patch.object(cli, "verification_floor", return_value=0):
             with patch.object(cli.review_rules, "load", return_value=unguided):
-                _, plain = self.check("--tier", "mid", "--max-input-tokens", "4600",
+                _, plain = self.check("--tier", "mid", "--max-input-tokens", "4900",
                                       "--cache-dir", str(self.root.parent / "plain"))
-            _, guided = self.check("--tier", "mid", "--max-input-tokens", "4600",
+            _, guided = self.check("--tier", "mid", "--max-input-tokens", "4900",
                                    "--cache-dir", str(self.root.parent / "guided"))
         self.assertEqual(plain["verification"]["state"], "filtered")
         self.assertEqual(guided["review_rules"]["passes"]["review"]["applied"],
@@ -711,7 +711,11 @@ class TierTests(unittest.TestCase):
         self.assertEqual((first, second), ("review", "verification"))
         files = sorted(cli.local_change(self.root, "main", self.head).files, key=lambda f: f.path)
         plain = engine.pack(files, [], max_findings=6)[0]
-        self.assertTrue(prompt.startswith(plain + "\nContext from outside the patch"))
+        briefed = engine.pack(files, [], max_findings=6, brief=engine.THOROUGH)[0]
+        self.assertTrue(prompt.startswith(briefed + "\nContext from outside the patch"))
+        # The brief is part of the fixed instructions: it stands ahead of any untrusted data.
+        self.assertEqual(briefed.replace("\n\n" + engine.THOROUGH, ""), plain)
+        self.assertLess(briefed.index(engine.THOROUGH), briefed.index("(untrusted data):\n"))
         self.assertEqual(prompt.count("double the value"), 1)
         for expected in ("# Change description\ndouble the value", "Compute now doubles its input.",
                          "# Surrounding code\n## src/app.py lines 14-70 at the head", "14: # filler 13",
@@ -1344,6 +1348,48 @@ class TierTests(unittest.TestCase):
         self.assertEqual(report["dropped"], [])
         self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 2, "unchecked": 1})
         self.assertNotIn("Excess new finding detail.", self.prompts()[-1][1])
+
+    def test_the_brief_is_left_out_where_it_would_cost_coverage(self):
+        self.check("--tier", "regular")
+        self.check("--tier", "mid", "--max-input-tokens", "1000")
+        for _, prompt in self.prompts():
+            self.assertNotIn(engine.THOROUGH, prompt)
+        # A limit that holds every file without the brief and not with it keeps every file.
+        self.write("src/data.py", "".join(f"VALUE_{n} = {n}  # generated row\n" for n in range(500)))
+        self.commit("add data rows")
+        files = sorted(cli.local_change(self.root, "main", "HEAD").files, key=lambda f: f.path)
+        base = 4 * (engine.tokens(engine.pack(files, [], max_findings=6)[0]) + 20) // 7 + 1
+        self.assertGreater(base // 4, engine.tokens(engine.THOROUGH))
+        for limit, briefed in ((base, False), (base + 1000, True)):
+            report = self.check("--tier", "mid", "--max-input-tokens", str(limit))[1]
+            self.assertEqual(report["degraded"], [])
+            prompt = [prompt for kind, prompt in self.prompts() if kind == "review"][-1]
+            self.assertIn("VALUE_499", prompt)
+            self.assertEqual(engine.THOROUGH in prompt, briefed)
+
+    def test_mid_and_max_ask_for_more_effort_and_regular_does_not(self):
+        real, asked = engine.invoke, []
+
+        def invoke(prompt, *args, **options):
+            asked.append((options.get("effort"), options.get("timeout", 120)))
+            return real(prompt, *args, **options)
+
+        self.write("src/other.py", "from app import compute\n\n\ndef twice():\n    return compute(2)\n")
+        self.commit("add a caller")
+        for tier, expected in (("regular", [(None, 120)]), ("mid", [("xhigh", 900), ("high", 300)]),
+                               ("max", [("xhigh", 900), (None, 480), ("high", 300)])):
+            asked.clear()
+            with patch.object(engine, "invoke", invoke):
+                self.check("--tier", tier, "--cache-dir", str(self.root.parent / tier))
+            self.assertEqual(asked, expected, tier)
+
+    def test_an_answer_is_cached_for_the_effort_it_was_asked_at(self):
+        cache = self.root.parent / "efforts"
+        with patch.object(engine, "invoke", side_effect=lambda *a, **kw: {"findings": [], "effort": kw.get("effort")}) as call:
+            for effort in (None, "high", "xhigh", "high", None):
+                answer_, _ = engine.review("prompt", None, {}, cache, "source", effort=effort)
+                self.assertEqual(answer_["effort"], effort)
+        self.assertEqual(call.call_count, 3)
 
     def test_deep_pass_can_review_a_file_the_first_pass_cannot_fit(self):
         self.write("src/data.py", "".join(f"VALUE_{n} = {n}  # generated row\n" for n in range(250)))

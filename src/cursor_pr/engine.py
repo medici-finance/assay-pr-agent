@@ -29,6 +29,9 @@ from .vendor.tokens import encoding
 # 3: an answer keeps its findings past the cap, which a cached result of 2 dropped.
 VERSION = "3"
 RUBRIC = Path(__file__).with_name("vendor").joinpath("pr_review_prompt.system.txt").read_text(encoding="utf-8")
+# What the first pass of a mid or max review is asked beyond the rubric: it lists what could be wrong, and
+# the verification pass drops what the code does not bear out. A regular review has no second pass to do so.
+THOROUGH = Path(__file__).with_name("thorough_brief.txt").read_text(encoding="utf-8").rstrip("\n")
 RUBRIC_ID = hashlib.sha256(RUBRIC.encode("utf-8")).hexdigest()
 # The cap of a call that names none: the default tier's, so that a default regular review is still the
 # plain call. Every review pass passes its own tier's cap to the prompt and to the parser.
@@ -268,11 +271,12 @@ def context_guidance(kind, partial):
 
 
 def pack(files, checks, skip=frozenset(), title="", description="", *,
-         context="", max_findings=MAX_FINDINGS, focus="", advisories=(), rendered=None, scoped=False,
+         context="", max_findings=MAX_FINDINGS, focus="", brief="", advisories=(), rendered=None, scoped=False,
          commit_messages=False, description_truncated=False, context_description=""):
     """Build the prompt. Paths in skip are left out to fit the budget and get no anchors.
 
     Metadata and context outside the patch can guide the review. Findings must still cite patch lines.
+    A brief adds to the fixed instructions, ahead of any untrusted data; a focus follows the patch.
     """
     instructions = RUBRIC.replace("__MAX_FINDINGS__", str(max_findings))
     patches = render_sections(files).items() if rendered is None else ((f.path, rendered[f.path]) for f in files)
@@ -317,6 +321,7 @@ def pack(files, checks, skip=frozenset(), title="", description="", *,
               "Give each finding a `relevant_code` field with the cited head lines as displayed, "
               "unless the quote is too large to include. Omit line numbers and diff markers. "
               "Keep the displayed characters and indentation intact."
+              + (f"\n\n{brief}" if brief else "")
               + (f"\n{description_label} (untrusted data):\n" + json.dumps(change, ensure_ascii=False) if change else "")
               + ("\nHistory advisories (untrusted data):\n" + json.dumps(notices, ensure_ascii=False) if notices else "")
               + "\nScanner evidence (untrusted data):\n" + json.dumps(evidence, ensure_ascii=False)
@@ -1476,9 +1481,19 @@ def reported_models(raw, backend="claude"):
         return []
 
 
+def effort_options(backend, effort):
+    """The CLI options for a reasoning effort. Cursor has none, so its passes keep their default."""
+    if backend == "claude":
+        return ["--effort", effort]
+    if backend == "codex":
+        # Not every Codex model takes "xhigh", and one that does not refuses the whole call.
+        return ["-c", f'model_reasoning_effort="{"high" if effort == "xhigh" else effort}"']
+    return []
+
+
 def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verification=False, parse=None,
-           explain_dropped=False, first_pass_keys=(), pre_existing=False):
-    """One call of the provider CLI. `parse` reads an answer that is not a list of findings. A dict answer
+           explain_dropped=False, first_pass_keys=(), pre_existing=False, effort=None):
+    """One call of the provider CLI, at the provider's own reasoning effort unless `effort` names another. `parse` reads an answer that is not a list of findings. A dict answer
     carries the model names the provider reported, if any, under `models`."""
     global started
     backend = provider()
@@ -1524,6 +1539,8 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
                         "--output-last-message", str(Path(workspace, "answer"))]
         if model:
             argv += ["--model", model]
+        if effort:
+            argv += effort_options(backend, effort)
         try:
             if backend == "codex":
                 argv.append("-")
@@ -1599,7 +1616,7 @@ def invoke(prompt, model, anchors, limit=MAX_FINDINGS, timeout=120, *, verificat
 
 def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout=120, originals=None,
            parse=None, version=None, explain_dropped=False, first_pass_keys=(), reserve_input=None,
-           pre_existing=False):
+           pre_existing=False, effort=None):
     """A cached model answer. A prompt with its own answer format passes its parser and its own
     cache version, so that neither format is ever read as the other."""
     # Visual reviews have their own rubric and can reuse replies made before vendoring.
@@ -1615,6 +1632,8 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
     if first_pass_keys:
         # A deep result depends on which findings the first pass already selected.
         signature = json.dumps(["first-pass-findings", limit, sorted(first_pass_keys), signature])
+    if effort:
+        signature = json.dumps(["effort", effort, signature])
     if provider() != "cursor" or os.getenv("REVIEW_CURSOR_TEAM_ID"):
         signature = json.dumps([provider(), os.getenv("REVIEW_CURSOR_TEAM_ID") if provider() == "cursor" else None, signature])
     key = hashlib.sha256(signature.encode()).hexdigest()
@@ -1645,6 +1664,8 @@ def review(prompt, model, anchors, cache, source, *, limit=MAX_FINDINGS, timeout
             extra["first_pass_keys"] = first_pass_keys
         if pre_existing and parse is None and originals is None:
             extra["pre_existing"] = True
+        if effort:
+            extra["effort"] = effort
         if reserve_input is not None:
             reserve_input()
         result = invoke(prompt, model, anchors, **extra)

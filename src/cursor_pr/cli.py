@@ -49,7 +49,10 @@ from .comment import FORGE_COMMENT_BYTES, RECEIPT_COST_BYTES, COMPACT_FINDING_ME
 from .publication import MAX_DEGRADED_ROWS, TIERS, publish, SCREEN_SECONDS, SCREEN_BUDGET_SECONDS, screen_past_cap, REFUSED_BY_HELPER, screen_rows, LEFT_OUT_ROW, without_rows, refused_within_cap, finding_id, past_cap_digest, published_ids, legacy_section_ids, left_out_record, LEFT_OUT, entry_ids, recorded_ids, sync_directory, add_left_out, recorded_left_out, follow_up_record, followed, remember_followed, follow_up_key, post_follow_ups, more_row  # noqa: F401  moved out of this file; re-exported for callers
 REQUEST_ERRORS = (ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError,
                   UnidiffParseError, yaml.YAMLError, subprocess.TimeoutExpired)
-TIMEOUTS = {"regular": 120, "mid": 240, "max": 480}
+TIMEOUTS = {"regular": 120, "mid": 900, "max": 480}
+VERIFICATION_TIMEOUT = 300
+# The first pass of a mid or max review, and verification, think longer than the provider would by itself.
+THOROUGH_EFFORT, VERIFICATION_EFFORT = "xhigh", "high"
 # Separate caps for the opt-in pre-existing advisories: scanner diagnostics and model-identified defects.
 SCANNER_ADVISORY_CAPS = {"regular": 3, "mid": 4, "max": 6}
 MODEL_ADVISORY_CAPS = {"regular": 2, "mid": 3, "max": 4}
@@ -255,7 +258,7 @@ def overlap_matching(left, right, preferred=()):
 
 
 def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left, first, deep, decisive, tier,
-                 budget):
+                 budget, effort=None):
     """Run the advisory pass and compare it with the decisive pass it copies. Only `result` changes."""
     if first is None:
         result.update(state="skipped", reason="the decisive pass it compares with did not complete")
@@ -269,7 +272,7 @@ def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left,
     result["pass"] = row
     try:
         run_and_compare(result, row, prompt, locations, args, source, cap=cap, timeout=timeout, first=first,
-                        deep=deep, decisive=decisive)
+                        deep=deep, decisive=decisive, effort=effort)
     except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.TimeoutExpired) as err:
         # An advisory failure is reported in its own field and never ends the review.
@@ -279,8 +282,10 @@ def run_proposed(result, prompt, locations, args, source, *, cap, timeout, left,
         result.update(state="failed", reason=type(err).__name__)
 
 
-def run_and_compare(result, row, prompt, locations, args, source, *, cap, timeout, first, deep, decisive):
-    answer, error = run_pass(row, prompt, locations, args, source, cap=cap, timeout=timeout)
+def run_and_compare(result, row, prompt, locations, args, source, *, cap, timeout, first, deep, decisive, effort=None):
+    # The effort of the pass it copies, so that only the rules differ.
+    options = {"effort": effort} if effort else {}
+    answer, error = run_pass(row, prompt, locations, args, source, cap=cap, timeout=timeout, **options)
     if row["state"] == "monthly-budget-skipped":
         result.update(state="skipped", reason=row["budget_reason"])
         return
@@ -757,6 +762,13 @@ def execute_review(args, verification_resources):
                                commit_messages=not args.change, description_truncated=change.description_truncated)
     fit_options = dict(rendered=rendered, scoped=scoped, model=args.model, **regular_options)
     first_pack, estimated, full, dropped = fit(files, checks, limit, cap, **fit_options)
+    brief = ""
+    if tier != "regular" and tokens(engine.THOROUGH, args.model) <= base // 4:
+        # The brief never costs coverage: it is left out when it would push a file out of the prompt, and
+        # under a limit so small that it would crowd out the context and the verification.
+        candidate, size, briefed_full, omitted = fit(files, checks, limit, cap, brief=engine.THOROUGH, **fit_options)
+        if size <= limit and omitted == dropped:
+            brief, first_pack, estimated, full = engine.THOROUGH, candidate, size, briefed_full
     if native_evidence:
         native = scanners.model_checks(static)
         if native:
@@ -779,7 +791,8 @@ def execute_review(args, verification_resources):
         if tier != "regular":
             first_pack, estimated, fates, first_context, first_baseline = with_context(
                 files, checks, first_pack, estimated, dropped, limit, cap, context.MID, raw,
-                rendered=rendered, scoped=scoped, description_kind=description_kind, model=args.model)
+                rendered=rendered, brief=brief, scoped=scoped, description_kind=description_kind,
+                model=args.model)
             prompt = first_pack[0]
         plans.append(({"name": "review", "estimated_input_tokens": estimated, "state": "planned"}, prompt, anchors, fates))
         first_paths = {path for path, lines in anchors.items() if lines}
@@ -832,8 +845,8 @@ def execute_review(args, verification_resources):
                     for old, new in zip(blocks, replacements, strict=True)):
                 continue
             candidate = pack(files, checks, frozenset(skipped), context=wider, max_findings=cap,
-                             focus=DEEP_FOCUS if is_deep else "", rendered=rendered, scoped=scoped,
-                             context_description=replacement_kind)[0]
+                             focus=DEEP_FOCUS if is_deep else "", brief="" if is_deep else brief,
+                             rendered=rendered, scoped=scoped, context_description=replacement_kind)[0]
             size = tokens(candidate, args.model)
             if size <= row["estimated_input_tokens"]:
                 row["estimated_input_tokens"] = size
@@ -996,6 +1009,8 @@ def execute_review(args, verification_resources):
     for row, pass_prompt, locations, blocks in plans:
         depth = "max" if row["name"] == "deep" else first_tier
         pass_options = {"first_pass_keys": {engine.finding_key(issue) for issue in findings}} if depth == "max" else {}
+        if depth == "mid":
+            pass_options["effort"] = THOROUGH_EFFORT
         if tier == "regular" and args.retry_interrupted and not args.request and args.expected_head is None:
             pass_options.update(retry_head=lambda: current_retry_head(args, change.head),
                                 remaining=budget - report["estimated_input_tokens"])
@@ -1097,7 +1112,8 @@ def execute_review(args, verification_resources):
             passes.append(row)
             report["estimated_input_tokens"] += size
             verdict, _ = run_pass(row, check, coverage, args, change.identity,
-                                  cap=before, timeout=120, originals=findings)
+                                  cap=before, timeout=VERIFICATION_TIMEOUT, originals=findings,
+                                  effort=VERIFICATION_EFFORT)
             if verdict is None and "verification" in rule_report["passes"]:
                 rule_report["passes"]["verification"]["state"] = "not sent"
             if verdict is not None:
@@ -1158,7 +1174,8 @@ def execute_review(args, verification_resources):
                      cap=caps[first_tier], timeout=TIMEOUTS["max" if name == "deep" else first_tier],
                      left=budget - report["estimated_input_tokens"], first=first_findings,
                      deep=deep_findings if name != "deep" else [], decisive=model_findings,
-                     tier=tier, budget=budget)
+                     tier=tier, budget=budget,
+                     effort=THOROUGH_EFFORT if name != "deep" and first_tier == "mid" else None)
     # Totals are real spend, the advisory pass included; it is labelled apart in its field and the receipt.
     spent = [*passes, *([report["proposed_guidance"]["pass"]] if "pass" in report.get("proposed_guidance", {}) else [])]
     report.update(findings=findings, dropped=dropped_findings, model_usage=total_usage(spent),
