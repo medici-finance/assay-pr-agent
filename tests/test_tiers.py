@@ -1351,24 +1351,32 @@ class TierTests(unittest.TestCase):
 
     def test_the_brief_is_left_out_where_it_would_cost_coverage(self):
         self.check("--tier", "regular")
-        self.check("--tier", "mid", "--max-input-tokens", "1000")
-        for _, prompt in self.prompts():
-            self.assertNotIn(engine.THOROUGH, prompt)
-        # A limit that holds every file without the brief and not with it keeps every file.
+        # At the lower limit the brief fits the first prompt, but then leaves too little for the verification.
+        for limit in (2500, 6000):
+            self.check("--tier", "mid", "--max-input-tokens", str(limit))
+        reviews = [prompt for kind, prompt in self.prompts() if kind == "review"]
+        self.assertEqual([engine.THOROUGH in prompt for prompt in reviews], [False, False, True])
         self.write("src/data.py", "".join(f"VALUE_{n} = {n}  # generated row\n" for n in range(500)))
         self.commit("add data rows")
         files = sorted(cli.local_change(self.root, "main", "HEAD").files, key=lambda f: f.path)
-        base = 4 * (engine.tokens(engine.pack(files, [], max_findings=6)[0]) + 20) // 7 + 1
-        self.assertGreater(base // 4, engine.tokens(engine.THOROUGH))
-        # Between the two is a limit that holds the brief but then no context: the context comes first.
-        brief = 4 * engine.tokens(engine.THOROUGH) // 7
-        for limit, briefed in ((base, False), (base + brief + 40, False), (base + 1000, True)):
+        plain, anchors = engine.pack(files, [], max_findings=6)[:2]
+        briefed = engine.tokens(engine.pack(files, [], max_findings=6, brief=engine.THOROUGH)[0])
+        check = cli.verification_floor([(None, plain, anchors, None)], files, 6, None)
+        # Room for every file but not for the brief too, then for the brief but no context, then for all of it.
+        without = 4 * (engine.tokens(plain) + 20) // 7 + 1
+        for limit, used in ((without, False), ((briefed + check) // 2 + 20, False), (briefed + check, True)):
             report = self.check("--tier", "mid", "--max-input-tokens", str(limit))[1]
             self.assertEqual(report["degraded"], [])
-            self.assertEqual(report["delivered"], "regular" if limit == base else "mid")
+            self.assertEqual(report["delivered"], "regular" if limit == without else "mid")
             prompt = [prompt for kind, prompt in self.prompts() if kind == "review"][-1]
             self.assertIn("VALUE_499", prompt)
-            self.assertEqual(engine.THOROUGH in prompt, briefed)
+            self.assertEqual(engine.THOROUGH in prompt, used)
+
+    def test_the_brief_stays_when_there_is_no_context_to_give_way_to(self):
+        with patch.object(cli.context, "assemble", side_effect=lambda names, raw, *a, **kw: (
+                "", [{"name": name, "state": "empty"} for name in names])):
+            self.check("--tier", "mid")
+        self.assertIn(engine.THOROUGH, self.prompts()[0][1])
 
     def test_mid_and_max_ask_for_more_effort_and_regular_does_not(self):
         real, asked = engine.invoke, []

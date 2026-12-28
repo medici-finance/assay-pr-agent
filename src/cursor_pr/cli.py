@@ -762,13 +762,17 @@ def execute_review(args, verification_resources):
                                commit_messages=not args.change, description_truncated=change.description_truncated)
     fit_options = dict(rendered=rendered, scoped=scoped, model=args.model, **regular_options)
     first_pack, estimated, full, dropped = fit(files, checks, limit, cap, **fit_options)
-    brief, unbriefed = "", (first_pack, estimated, full)
-    if tier != "regular" and tokens(engine.THOROUGH, args.model) <= base // 4:
-        # The brief never costs coverage: it is left out when it would push a file out of the prompt, and
-        # under a limit so small that it would crowd out the context and the verification.
+    brief, first_limit, unbriefed = "", limit, (first_pack, estimated, full)
+    if tier != "regular" and estimated <= limit:
+        # The brief never costs coverage: it is left out when it would push a file out of the prompt. It asks for
+        # more findings, so the first prompt also leaves room to verify as many as the cap. A max review counts
+        # the mid budget too: its first prompt stays the one a mid review sends.
+        floor = verification_floor([(None, first_pack[0], first_pack[1], None)], files, cap, args.model)
+        briefed_limit = min(limit, TIERS["mid"] * base - floor)
         candidate, size, briefed_full, omitted = fit(files, checks, limit, cap, brief=engine.THOROUGH, **fit_options)
-        if size <= limit and omitted == dropped:
-            brief, first_pack, estimated, full = engine.THOROUGH, candidate, size, briefed_full
+        if size <= briefed_limit and omitted == dropped:
+            brief, first_limit = engine.THOROUGH, briefed_limit
+            first_pack, estimated, full = candidate, size, briefed_full
     if native_evidence:
         native = scanners.model_checks(static)
         if native:
@@ -790,13 +794,14 @@ def execute_review(args, verification_resources):
     if has_text and estimated <= limit:
         if tier != "regular":
             context_options = dict(rendered=rendered, scoped=scoped, description_kind=description_kind, model=args.model)
-            briefed = with_context(files, checks, first_pack, estimated, dropped, limit, cap, context.MID, raw,
+            briefed = with_context(files, checks, first_pack, estimated, dropped, first_limit, cap, context.MID, raw,
                                    brief=brief, **context_options)
             if brief and not any(row["state"] in USED for row in briefed[2]):
                 # Context is what a mid review adds, so the brief also gives way to the first of it.
-                first_pack, estimated, full = unbriefed
-                brief, briefed = "", with_context(files, checks, first_pack, estimated, dropped, limit, cap,
-                                                  context.MID, raw, **context_options)
+                plain = with_context(files, checks, unbriefed[0], unbriefed[1], dropped, limit, cap, context.MID, raw,
+                                     **context_options)
+                if any(row["state"] in USED for row in plain[2]):
+                    brief, briefed, full = "", plain, unbriefed[2]
             first_pack, estimated, fates, first_context, first_baseline = briefed
             prompt = first_pack[0]
         plans.append(({"name": "review", "estimated_input_tokens": estimated, "state": "planned"}, prompt, anchors, fates))
