@@ -164,24 +164,29 @@ class HelpRequestTests(unittest.TestCase):
         self.assertEqual((code, [verb for verb, _ in calls]), (0, ["change", "comment"]))
 
     def test_f1_where_it_is_off_is_answered_with_one_line_that_says_nothing_of_the_setup(self):
-        notes, jobs, ran = [self.note(82, "/review-f1"), self.note(83, "/review-f1", author=8)], Jobs(self.state), []
+        notes, jobs, ran = [self.note(81, "/review-f1"), self.note(83, "/review-f1", author=8)], Jobs(self.state), []
         with patch.object(discovery, "open_changes", return_value=([3], True)), \
              patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
              patch.dict(os.environ, {"REVIEW_F1_ENABLED": "0"}):
             cycle({self.gh.key: self.gh}, self.state, jobs, {self.gh.key: self.since},
                   lambda project, number, state, *kind: ran.append(kind) or "failed")
         self.assertEqual(ran, [("f1",)])  # Only the requester's own command.
-        argv = self.child_argv(tier="f1")
+        jobs.enqueue(self.gh.key, 3, 82, tier="f1")
+        self.assertEqual(jobs.next(), (self.gh.key, 3, 82))
+        argv = self.child_argv(82, tier="f1")
         for option in ("--max-input-tokens", "--max-findings", "--model", "--qualgen-store", "--scanner-ci"):
             self.assertNotIn(option, argv)
         forge = dict(url=self.gh.change_url(3), state="open", headSha=HEAD, title="t")
-        code, report, calls = self.answer(argv, forge, REVIEW_FORGE_STATUS="1")
+        with patch.object(cli, "claim_head", wraps=cli.claim_head) as claimed:
+            code, report, calls = self.answer(argv, forge, REVIEW_FORGE_STATUS="1")
+        self.assertEqual([call.args[1] for call in claimed.call_args_list], [HEAD])
         self.assertEqual((code, report["state"], report["forge_status"], report["model_invocations"]),
                          (0, "reviewed", "skipped", 0))
         self.assertEqual([verb for verb, _ in calls], ["change", "comment"])
         body = "F1 is switched off.\n\n" + ATTRIBUTION + "\n"
         self.assertEqual((calls[1][1]["Body"], calls[1][1]["Head"], calls[1][1]["AlreadyPosted"]), (body, HEAD, False))
-        self.assertTrue(self.answer(argv, forge)[2][1][1]["AlreadyPosted"])  # Once per head.
+        self.assertEqual(self.row(), ("reviewed", HEAD))  # The child settles the queued request.
+        self.assertTrue(self.answer(argv[:argv.index("--queue")], forge)[2][1][1]["AlreadyPosted"])  # Once per head.
         self.assertEqual(context.earlier_comments([dict(body="/review-f1"), dict(body=body), dict(body=body + "Why?")]),
                          "## Comment 1\n" + body + "Why?")
         # Where F1 is on, the command is a review as before.
