@@ -97,7 +97,7 @@ def help_text(f1=None):
     It lists /review-f1 only where F1 is enabled, or as f1 says."""
     f1 = f1_enabled() if f1 is None else f1
     rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items() if kind != "f1" or f1]
-    return "\n".join([HELP_HEADING, "", "Post a new comment with one of these commands alone on its first line. "
+    return "\n".join([HELP_HEADING, "", "Post a new comment that holds one of these commands and nothing else. "
                       "Only the accounts configured as requesters are answered.", "", *rows, "", ATTRIBUTION]) + "\n"
 
 

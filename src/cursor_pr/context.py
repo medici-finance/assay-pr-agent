@@ -334,8 +334,9 @@ def earlier_comments(notes):
     # Not the commands, and not what the reviewer itself answered them with.
     # A comment that only starts like a command, such as /help me, is discussion, as it is to the poller. So is what
     # follows a command's line.
-    rows = [body.partition("\n")[2].strip() if command(body) in COMMANDS else body for body in rows]
-    rows = [body for body in rows if body and not is_review_summary(body)]
+    rows = [body.partition("\n")[2].strip() if command(body) in COMMANDS else body
+            for body in rows if not is_review_summary(body)]
+    rows = [body for body in rows if body]
     return "\n\n".join(f"## Comment {index}\n{body[:1500]}" for index, body in enumerate(rows[-10:], 1))
 
 
