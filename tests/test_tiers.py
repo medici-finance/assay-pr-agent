@@ -1360,9 +1360,12 @@ class TierTests(unittest.TestCase):
         files = sorted(cli.local_change(self.root, "main", "HEAD").files, key=lambda f: f.path)
         base = 4 * (engine.tokens(engine.pack(files, [], max_findings=6)[0]) + 20) // 7 + 1
         self.assertGreater(base // 4, engine.tokens(engine.THOROUGH))
-        for limit, briefed in ((base, False), (base + 1000, True)):
+        # Between the two is a limit that holds the brief but then no context: the context comes first.
+        brief = 4 * engine.tokens(engine.THOROUGH) // 7
+        for limit, briefed in ((base, False), (base + brief + 40, False), (base + 1000, True)):
             report = self.check("--tier", "mid", "--max-input-tokens", str(limit))[1]
             self.assertEqual(report["degraded"], [])
+            self.assertEqual(report["delivered"], "regular" if limit == base else "mid")
             prompt = [prompt for kind, prompt in self.prompts() if kind == "review"][-1]
             self.assertIn("VALUE_499", prompt)
             self.assertEqual(engine.THOROUGH in prompt, briefed)

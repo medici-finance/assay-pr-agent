@@ -762,7 +762,7 @@ def execute_review(args, verification_resources):
                                commit_messages=not args.change, description_truncated=change.description_truncated)
     fit_options = dict(rendered=rendered, scoped=scoped, model=args.model, **regular_options)
     first_pack, estimated, full, dropped = fit(files, checks, limit, cap, **fit_options)
-    brief = ""
+    brief, unbriefed = "", (first_pack, estimated, full)
     if tier != "regular" and tokens(engine.THOROUGH, args.model) <= base // 4:
         # The brief never costs coverage: it is left out when it would push a file out of the prompt, and
         # under a limit so small that it would crowd out the context and the verification.
@@ -789,10 +789,15 @@ def execute_review(args, verification_resources):
     first_paths = set()
     if has_text and estimated <= limit:
         if tier != "regular":
-            first_pack, estimated, fates, first_context, first_baseline = with_context(
-                files, checks, first_pack, estimated, dropped, limit, cap, context.MID, raw,
-                rendered=rendered, brief=brief, scoped=scoped, description_kind=description_kind,
-                model=args.model)
+            context_options = dict(rendered=rendered, scoped=scoped, description_kind=description_kind, model=args.model)
+            briefed = with_context(files, checks, first_pack, estimated, dropped, limit, cap, context.MID, raw,
+                                   brief=brief, **context_options)
+            if brief and not any(row["state"] in USED for row in briefed[2]):
+                # Context is what a mid review adds, so the brief also gives way to the first of it.
+                first_pack, estimated, full = unbriefed
+                brief, briefed = "", with_context(files, checks, first_pack, estimated, dropped, limit, cap,
+                                                  context.MID, raw, **context_options)
+            first_pack, estimated, fates, first_context, first_baseline = briefed
             prompt = first_pack[0]
         plans.append(({"name": "review", "estimated_input_tokens": estimated, "state": "planned"}, prompt, anchors, fates))
         first_paths = {path for path, lines in anchors.items() if lines}
