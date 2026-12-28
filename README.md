@@ -708,7 +708,7 @@ name that is not valid UTF-8, or that holds a backslash, is shown escaped (`\xe9
 backslash) and accepted back in that form, so no two files ever print the same. A finding on such a file is
 reported in the summary only, without an inline comment or check annotation. A diff counts as opened for a pass only
 once that pass has received every added and removed line of it in full, including every slice of a long line in any order; a pass that read only part of the diffs keeps its
-findings and the review is marked partial. `/help` lists `/review-f1` only when it is enabled. F1 runs no static scanners and reads no CI reports, and rejects `--scanner-ci`. Both passes receive the
+findings and the review is marked partial. `/help` lists `/review-f1` only when it is enabled. Where it is not, the reviewer answers `/review-f1` with one comment, `F1 is switched off.`, which calls no model and says nothing about the setup; as with `/help`, it is posted once per head. F1 runs no static scanners and reads no CI reports, and rejects `--scanner-ci`. Both passes receive the
 target commit's [repository review guidance](#repository-review-guidance) for the changed paths, under the same
 default-branch condition as other reviews, and the comment reports it. Each pass can run
 for up to one hour, and working out coverage after the passes shares one ten-minute budget; once it is spent

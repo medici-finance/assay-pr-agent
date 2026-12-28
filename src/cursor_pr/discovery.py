@@ -74,16 +74,22 @@ HELP = {
     "help": "Posts this list. It calls no model.",
 }
 HELP_HEADING = "Assay PR Agent commands"
+# The whole answer to /review-f1 where F1 is off. The comment can be public, so it says nothing of the setup.
+F1_OFF = f"F1 is switched off.\n\n{ATTRIBUTION}\n"
 
 
 def retry_command(tier):
     return next((name for name, value in COMMANDS.items() if value == tier), "/review")
 
 
+def f1_enabled():
+    return os.getenv("REVIEW_F1_ENABLED") == "1"
+
+
 def help_text(f1=None):
     """The /help comment. Fixed text: nothing of the change or of what a requester wrote is in it.
     It lists /review-f1 only where F1 is enabled, or as f1 says."""
-    f1 = os.getenv("REVIEW_F1_ENABLED") == "1" if f1 is None else f1
+    f1 = f1_enabled() if f1 is None else f1
     rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items() if kind != "f1" or f1]
     return "\n".join([HELP_HEADING, "", "Post a new comment that holds one of these commands and nothing else. "
                       "Only the accounts configured as requesters are answered.", "", *rows, "", ATTRIBUTION]) + "\n"
@@ -195,8 +201,6 @@ def is_request(project, number, note, since, commands=COMMANDS):
             or type(comment) is not int or not 0 < comment < 2**63 or not isinstance(note.get("body"), str)
             or note["body"].strip() not in commands or not note.get("createdAt")
             or note["createdAt"] != note.get("updatedAt")):
-        return False
-    if commands is COMMANDS and note["body"].strip() == "/review-f1" and os.getenv("REVIEW_F1_ENABLED") != "1":
         return False
     if (commands is COMMANDS and COMMANDS[note["body"].strip()] == "security"
             and not getattr(project, "security_review", False)):

@@ -27,7 +27,7 @@ from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
 from .f1 import deadline as f1_deadline
 from .credentials import SETUP_INPUTS, forge_credentials
-from .discovery import (auto_preference_commands, discover_automatic, poll_project, refresh_auto_preferences,
+from .discovery import (auto_preference_commands, discover_automatic, f1_enabled, poll_project, refresh_auto_preferences,
                         refresh_shepherd_commands, retry_command, writer_reads)
 from . import discovery, trusted
 from .forge_status import review_outcome
@@ -829,9 +829,12 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         argv.append("--post")
     if private_head is None and automatic_pin is not None:
         argv.extend(["--expected-head", automatic_pin])
-    if tier == "help":
-        # Answered from the command table: no history, scanner, budget, cap or model is its concern.
+    f1_off = tier == "f1" and not f1_enabled()
+    if tier == "help" or f1_off:
+        # Answered with fixed text: no history, scanner, budget, cap or model is its concern.
         argv.append("--help-comment")
+        if f1_off:
+            argv.append("--f1")
     else:
         # A dropped-finding diagnostic is a fresh review at its tier, with the rejections explained.
         argv.extend(review_options(project, state, tier.removeprefix("dropped-"),
@@ -871,7 +874,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     for key in list(env):
         if key.startswith("REVIEW_SECRET_"):
             del env[key]
-    deadline = f1_deadline() if tier == "f1" else REVIEW_SECONDS
+    deadline = f1_deadline() if tier == "f1" and not f1_off else REVIEW_SECONDS
     stdout = supervised(argv, cwd=project.checkout, env=env, **({"seconds": deadline} if tier == "f1" else {}))
     if private_head is not None:
         return private_result(stdout, private_head)

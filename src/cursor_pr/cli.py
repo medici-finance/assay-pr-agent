@@ -417,7 +417,8 @@ def parser():
     review_mode.add_argument("--explain-dropped", action="store_true",
                              help="Run a fresh review and report why findings failed validation")
     p.add_argument("--help-comment", action="store_true",
-                   help="Answer --change with the list of comment commands instead of a review, without any model call")
+                   help="Answer --change with the list of comment commands instead of a review, without any model call. "
+                        "With --f1, answer that F1 is switched off")
     evidence = p.add_mutually_exclusive_group()
     evidence.add_argument("--go-analysis-producer", help="Trusted CI producer for --expected-change-url")
     evidence.add_argument("--go-report", type=Path, help="Assay go-analysis/v1 JSON for this head")
@@ -474,7 +475,7 @@ def execute(args):
 
 
 def help_answer(args):
-    """The report of a /help request. Only the head is read from the forge, to bind the comment to it:
+    """The report of a /help request, or of a /review-f1 where F1 is off. Only the head is read from the forge, to bind the comment to it:
     no file, scanner, history, budget or provider takes part, and nothing of the change is reported."""
     if (not args.change or not args.post or args.visual or args.security or args.explain_dropped
             or args.tier not in (None, "regular")
@@ -494,7 +495,8 @@ def help_answer(args):
         # A prepared report is not looked for: the answer is the same text every time.
         claim_head(args, change["headSha"])
     return {"provider": providers.provider(), "source": change["url"], "head": change["headSha"], "state": "reviewed",
-            "help": sorted(COMMANDS), "findings": [], "model_invocations": 0, "model_usage": None}, 0
+            "help": sorted(COMMANDS), "findings": [], "model_invocations": 0, "model_usage": None,
+            **({"f1_off": True} if getattr(args, "f1", False) else {})}, 0
 
 
 def execute_review(args, verification_resources):
@@ -504,10 +506,10 @@ def execute_review(args, verification_resources):
                               or args.request or args.post or args.sarif or args.visual or args.security
                               or args.help_comment or args.forge_status or args.inline_comments):
         raise ReviewError("--shepherd-evidence requires an unpublished, head-pinned private poller review")
-    if getattr(args, "f1", False):
-        f1.check_options(args)
     if args.help_comment:
         return help_answer(args)
+    if getattr(args, "f1", False):
+        f1.check_options(args)
     if (args.max_input_tokens is not None and args.max_input_tokens < 1) or (args.head and not args.base) or (args.post and (not args.change or args.estimate)):
         raise ReviewError("Invalid budget or incompatible --head/--post options")
     if bool(args.queue) != bool(args.request) or (args.request and not args.change):

@@ -15,7 +15,7 @@ from .credentials import durable_private_file, private_file
 from . import auto_delta, claims, contracts, drift, f1, failures, history, history_signals, more_findings, providers, receipt, scanners, security, setting_references, severity, visual
 from .fitting import USED
 from .comment import FORGE_COMMENT_BYTES, bounded_findings, comment_text, evidence, finding_line, fit_comment_rows, fit_section, fit_tier_comment, guidance_rows, omission_notice, policy_rows, proposed_section, rejection_rows, render_publication, shortened_finding, size_of, verification_line, walkthrough_section
-from .discovery import DROPPED_COMMANDS, help_text
+from .discovery import DROPPED_COMMANDS, F1_OFF, help_text
 from .source import ForgeCommentError, ReviewError, check_publication, post_comment, posted_marker as source_posted_marker, publication_keys as source_publication_keys, withheld_identifiers
 from .setup import state_dir
 
@@ -29,8 +29,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     _, number = address.rsplit("#", 1)
     state = state if state is not None else state_dir()
     if "help" in report:
-        # Fixed text from the command table. A repeat at the same head finds it already posted.
-        post_comment(project, int(number), head, help_text(), state)
+        # Fixed text. A repeat at the same head finds it already posted.
+        post_comment(project, int(number), head, F1_OFF if report.get("f1_off") else help_text(), state)
         return
     if "map" in report:
         # A visual review is a comment of its own shape, laid out and bounded by its module.
