@@ -111,7 +111,7 @@ diagnostics are rare.
   [AGENTS.md](AGENTS.md#review-your-branch-before-you-submit-it) describes, and fix what it
   finds. The procedure is written for agents: its independent-review step needs an agent
   harness, so a person without one says in the pull request that it was not run.
-- **Reviews on a pull request** are started by a comment that is exactly `/review` (the
+- **Reviews on a pull request** are started by a comment whose first line is exactly `/review` (the
   project's default depth), or `/review-regular`, `/review-mid` or `/review-max` to choose a
   depth ([README](README.md#request-a-review-in-a-pr-or-mr)). Only accounts the deployment
   authorises can start one (listed requesters, or repository write access where that policy is

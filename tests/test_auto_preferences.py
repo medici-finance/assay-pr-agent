@@ -128,7 +128,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
 
     def test_unsubscribe_overrides_project_and_status_does_not_run_model(self):
         project = replace(self.project, auto_review=replace(self.project.auto_review, mode="on-push"))
-        stop, status = self.note("/review unsubscribe", 2), self.note("/review status", 3)
+        stop, status = self.note("/review unsubscribe\n\n---\n_Signed by a tool._", 2), self.note("/review status", 3)
         called, receipts = self.tick([status, stop], project=project)
         self.assertEqual(0, called)
         self.assertEqual(2, len(receipts))
@@ -1127,6 +1127,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertEqual((0, []), self.tick([self.note("/review subscribe", 1, **changes)]))
         self.assertEqual((0, []), self.tick([self.note("/review subscribe please", 1)]))
+        self.assertEqual((0, []), self.tick([self.note("Please run:\n/review subscribe", 1)]))
         called, receipts = self.tick([self.note("/review subscribe", 1)], project=no_policy)
         self.assertEqual(0, called)
         self.assertIn("needs explicit contributor and target branch allowlists", receipts[0])

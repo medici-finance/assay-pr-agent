@@ -66,10 +66,10 @@ class HelpRequestTests(unittest.TestCase):
                     createdAt="2026-07-01T00:00:00+00:00", updatedAt="2026-07-01T00:00:00+00:00",
                     url=f"{self.gh.change_url(3)}#issuecomment-{comment}")
 
-    def test_the_command_is_a_request_only_as_the_whole_comment_of_a_requester(self):
-        bodies = ["/help", " /help\n", "/help me", "/helpme", "> /help", "/Help", "/review /help"]
+    def test_the_command_is_a_request_only_as_the_first_line_of_a_requesters_comment(self):
+        bodies = ["/help", " /help\n", "/help me", "/helpme", "> /help", "/Help", "/review /help", "/help\nThanks"]
         self.assertEqual([discovery.is_request(self.gh, 3, self.note(81 + n, body), self.since) for n, body in enumerate(bodies)],
-                         [True, True, False, False, False, False, False])
+                         [True, True, False, False, False, False, False, True])
         self.assertFalse(discovery.is_request(self.gh, 3, self.note(90, "/help", author=8), self.since))
 
     def test_a_help_request_is_queued_and_run_as_itself_beside_a_review(self):

@@ -57,7 +57,7 @@ class ShepherdIntakeTests(unittest.TestCase):
         self.poll([self.note(92, "/shepherd"), start])
         self.assertEqual(self.queue.active(), [self.job])
         self.assertEqual(self.queue.usage(self.job), (1, 12))
-        self.poll([self.note(93, "/shepherd stop"), start])
+        self.poll([self.note(93, "/shepherd stop\n\n---\n_Signed by a tool._"), start])
         self.jobs.shepherd = ShepherdQueue(self.path / "handoff")
         self.poll([start, self.note(92, "/shepherd")])
         self.assertIsNone(self.queue.requester(self.job))

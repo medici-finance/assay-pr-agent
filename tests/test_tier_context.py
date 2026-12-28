@@ -107,6 +107,12 @@ class TierContextTests(unittest.TestCase):
                                                           "## Comment 2\n/review-max read the old base\n\n"
                                                           "## Comment 3\nPlease look at the retry path.")
 
+    def test_what_follows_a_command_is_conversation_without_the_command(self):
+        notes = [{"body": "/review-max\r\n\r\nThe retry is meant to stay."}, {"body": "/review-mid\n\n"},
+                 {"body": "See below.\n/review"}]
+        self.assertEqual(context.earlier_comments(notes), "## Comment 1\nThe retry is meant to stay.\n\n"
+                                                          "## Comment 2\nSee below.\n/review")
+
     def test_verification_preserves_distinct_findings_at_the_same_location(self):
         issue = dict(path="app.py", line=1, end_line=1, title="First issue", message="First defect")
         other = dict(issue, title="Other issue", message="Different defect")
