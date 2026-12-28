@@ -19,7 +19,7 @@ The rest of this section states what the code enforces, in the order a request m
 
 The poller queues a review only when a new comment on an open change meets all of these requirements:
 
-- The first line of the comment is `/review` and nothing else apart from surrounding whitespace. Lines below it, such as the attribution an agent adds to its comments, do not matter. A quoted or decorated command such as `> /review` or `/review please` is an ordinary comment, and so is a command on a later line. This holds for every command below, `/shepherd` included.
+- The first line of the comment is `/review` and nothing else apart from surrounding whitespace. Blank lines above it do not count. Lines below it, such as the attribution an agent adds to its comments, do not matter. A quoted or decorated command such as `> /review` or `/review please` is an ordinary comment, and so is a command on a later line. This holds for every command below, `/shepherd` included.
 - The author's numeric account ID is in the project's `requester_ids`. Setup resolves usernames to IDs once. The list is the control on who can spend model budget; nothing limits a listed account beyond one review per comment.
 - The comment is unedited, with equal created and updated timestamps, and is not older than the project's activation.
 - On GitHub, the author type is `User`, which refuses bots, organizations and mannequins, and the comment URL is that change's `#issuecomment-<id>`.
