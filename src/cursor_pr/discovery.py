@@ -61,7 +61,8 @@ HELP = {
     "mid": "Reviews more context and verifies findings at 2 times the regular limit, in up to 2 model calls.",
     "max": "Adds a deep pass over changed files, tests and earlier comments, then verifies findings. "
            "Up to 3 calls at 10 times the regular limit.",
-    "f1": "Opt-in Assay F1 review. General and Contracts independently inspect the frozen change without an input-token budget.",
+    "f1": "Opt-in Assay F1 review: independent passes over the frozen change that can read the rest of the repository, "
+          "without an input-token budget. With Claude, a last pass checks every finding.",
     "visual": "Explains where the diff is, what changed and what to check in at most one call with its own limit.",
     "security": "Advisory security review of the patch, scanner candidates and the target's trust boundary, in at most "
                 "one call with its own limit. Never a merge gate. Answered only where the project enables it.",

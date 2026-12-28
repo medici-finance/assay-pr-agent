@@ -1,4 +1,6 @@
-"""Assay F1: independent, tool-assisted General and Contracts reviews of frozen Git objects."""
+"""Assay F1: independent, tool-assisted General and Contracts reviews of frozen Git objects.
+
+This is the Codex review. With the Claude provider, run hands over to deep.py, which shares the checks here."""
 import contextlib
 from contextlib import closing
 import json
@@ -45,6 +47,10 @@ COMMENT_REASON = {NOT_TIED: COMMENT_LABEL, BUDGET_SPENT: COMMENT_LABEL, CAP_REAC
 # What a report prepared before the reasons were split carries in a dropped row: main's one reason. A restart
 # replays a prepared publication as it was saved, so a row saved by the previous build is still read here.
 PREPARED_REASON = {COMMENT_LABEL: COMMENT_LABEL}
+# Why the checking pass of a Claude review (deep.py) dropped a finding. validated never emits these.
+CHECKED_WRONG = "wrong, says the checking pass"
+CHECKED_DUPLICATE = "duplicate of another finding"
+CHECK_REASON = {reason: reason for reason in (CHECKED_WRONG, CHECKED_DUPLICATE)}
 SKILLS = {
     "general": """# General regression review
 
@@ -75,8 +81,9 @@ SCHEMA = {"type": "object", "required": ["findings", "evidence_complete"], "addi
 def check_options(args):
     if not saved_integer(state_dir(), "REVIEW_F1_ENABLED", 0, 1, 0):
         raise ReviewError("Assay F1 is disabled. Enable /review-f1 in Settings or set REVIEW_F1_ENABLED=1.")
-    if providers.provider() != "codex" or auth_mode("codex") != "login":
-        raise ReviewError("Assay F1 requires the Codex provider with subscription login.")
+    provider = providers.provider()
+    if provider not in ("codex", "claude") or auth_mode(provider) != "login":
+        raise ReviewError("Assay F1 requires the Codex or Claude provider with subscription login.")
     project = getattr(args, "forge_project", None)
     if monthly_budget.ENV in os.environ or getattr(project, "monthly_input_tokens", None) is not None:
         raise ReviewError("Assay F1 cannot reserve an unbounded run against a monthly input-token allowance.")
@@ -91,16 +98,20 @@ def check_options(args):
         raise ReviewError("Assay F1 requires an explicit review request.")
 
 
+def navigator_command(checkout, target, change, patch_base, *options):
+    """The interpreter's arguments that serve the frozen change to a provider CLI."""
+    return ["-I", str(Path(f1_navigator.__file__).resolve()), "--repo", str(checkout), "--target-repo", str(target),
+            "--base", change.base, "--head", change.head, "--patch-base", patch_base, *options]
+
+
 def command(work, model, checkout, target, change, patch_base):
-    navigator = [str(Path(f1_navigator.__file__).resolve()), "--repo", str(checkout), "--target-repo", str(target),
-                 "--base", change.base, "--head", change.head, "--patch-base", patch_base,
-                 "--diff-log", str(work / "served.jsonl")]
+    navigator = navigator_command(checkout, target, change, patch_base, "--diff-log", str(work / "served.jsonl"))
     argv = ["codex", "exec", "--model", model, "--ephemeral", "--json", "--skip-git-repo-check",
             "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only",
             "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "-c", 'model_reasoning_effort="xhigh"',
             # TOML accepts literal UTF-8 but not the surrogate pairs ensure_ascii writes outside the BMP.
             "-c", "mcp_servers.repo.command=" + json.dumps(sys.executable, ensure_ascii=False),
-            "-c", "mcp_servers.repo.args=" + json.dumps(["-I", *navigator], ensure_ascii=False),
+            "-c", "mcp_servers.repo.args=" + json.dumps(navigator, ensure_ascii=False),
             "-c", "mcp_servers.repo.required=true", "-c", "mcp_servers.repo.startup_timeout_sec=45",
             # One navigator call may stream for 75 seconds and then compute a path's patch shape.
             "-c", "mcp_servers.repo.tool_timeout_sec=300"]
@@ -211,7 +222,7 @@ def comment_reason(reason):
     """The reason as the posted comment shows it: one label for each way a check could not tie an F1 finding.
     A reason this build does not emit is read only when it is the one a prepared report of the previous
     build carries; any other fails, so no new text reaches a comment."""
-    return COMMENT_REASON.get(reason) or PREPARED_REASON[reason]
+    return COMMENT_REASON.get(reason) or CHECK_REASON.get(reason) or PREPARED_REASON[reason]
 
 
 def validated(items, navigator, budget=None):
@@ -286,32 +297,35 @@ def validated(items, navigator, budget=None):
     return findings, dropped
 
 
-def usage_sum(samples):
+def usage_sum(samples, keys=("input_tokens", "cached_input_tokens", "output_tokens")):
     """Add the integer token counts the passes reported, ignoring any other value."""
     return {key: sum(s[key] for s in samples if type(s.get(key)) is int)
-            for key in ("input_tokens", "cached_input_tokens", "output_tokens")
+            for key in keys
             if any(type(s.get(key)) is int for s in samples)}
 
 
 def deadline():
     """The poller's limit for one F1 review: both passes at their own limit, the shared coverage replay,
-    plus checkout and validation."""
+    plus checkout and validation. All calls of a Claude review together keep to the time of those two passes
+    (deep.REVIEW_SECONDS)."""
     return 2 * (PASS_SECONDS + supervise.GRACE_SECONDS + 10) + REPLAY_SECONDS + 900
 
 
-def run_provider(work, argv, prompt, env, events):
+def run_provider(work, argv, prompt, env, events, seconds=None, lifeline=None):
     # The installed CLI may launch a native child and MCP servers. Give each pass
     # its own supervised group; a dead reviewer also closes the supervisor's lifeline.
-    read_fd, life = os.pipe()
+    # A caller that runs several at once passes the read end of one pipe for them all, and ends them by closing it.
+    seconds = PASS_SECONDS if seconds is None else seconds
+    read_fd, life = os.pipe() if lifeline is None else (lifeline, None)
     try:
         # The supervisor terminates its whole group even on success. A fixed shell
         # wrapper saves the actual CLI status first. All arguments are passed verbatim.
         wrapper = ["/bin/sh", "-c", '"$@"; echo "$?" > provider-status', "assay-f1", *argv]
-        command = [sys.executable, "-I", supervise.__file__, str(read_fd), str(PASS_SECONDS), "", *wrapper]
+        command = [sys.executable, "-I", supervise.__file__, str(read_fd), str(seconds), "", *wrapper]
         with subprocess.Popen(command, cwd=work, stdin=subprocess.PIPE, stdout=events, stderr=subprocess.DEVNULL,
                               env=env, process_group=0, pass_fds=(read_fd,)) as process:
             try:
-                process.communicate(prompt.encode(), timeout=PASS_SECONDS + supervise.GRACE_SECONDS + 10)
+                process.communicate(prompt.encode(), timeout=seconds + supervise.GRACE_SECONDS + 10)
             finally:
                 if process.poll() is None:
                     try:
@@ -321,8 +335,9 @@ def run_provider(work, argv, prompt, env, events):
         status = work / "provider-status"
         return int(status.read_text()) if status.is_file() else -1
     finally:
-        os.close(read_fd)
-        os.close(life)
+        if life is not None:
+            os.close(read_fd)
+            os.close(life)
 
 
 def invoke(work, argv, prompt, env, row, navigator, opened=None, replay=None):
@@ -396,6 +411,9 @@ def guidance(args, change, root, checkout, target, paths):
 def run(args, change, checkout, target, *, before_call, note_models, root=None):
     if not valid_sha(change.base) or not valid_sha(change.head):
         raise ReviewError("Assay F1 requires both frozen commit IDs.")
+    if providers.provider() == "claude":
+        from . import deep  # It builds on this module.
+        return deep.run(args, change, checkout, target, before_call=before_call, note_models=note_models, root=root)
     model = args.model if args.model and args.model != "auto" else MODEL
     args.model = model
     with tempfile.TemporaryDirectory(prefix="assay-f1-") as scratch, closing(

@@ -423,9 +423,11 @@ def configure_locked(state, force_login):
     mode = retry(lambda: auth_mode(backend, ask("Authentication method (login/api-key)", default_mode)))
     settings["REVIEW_AUTH_MODE"] = mode
     settings["REVIEW_F1_ENABLED"] = "0"
-    if backend == "codex" and mode == "login":
+    if backend in ("codex", "claude") and mode == "login":
         default = "y" if previous.get("REVIEW_F1_ENABLED") == "1" else "n"
-        answer = ask("Enable /review-f1 (two Codex passes with no input-token budget)? (y/n)", default)
+        passes = ("two Codex passes" if backend == "codex" else
+                  "three Claude passes for each part of the diff and a check of every finding,")
+        answer = ask(f"Enable /review-f1 ({passes} with no input-token budget)? (y/n)", default)
         settings["REVIEW_F1_ENABLED"] = "1" if answer.lower() in ("y", "yes") else "0"
     bundle = Path(tempfile.mkdtemp(dir=state, prefix=".review-setup-"))
     committed = False

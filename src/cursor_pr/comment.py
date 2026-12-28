@@ -24,7 +24,7 @@ def row_head(issue, *, compact=False, shorten_path=False, withheld=()):
         tag = hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]  # Of the path as shown: no digest of a redacted span.
         path = f"…/{path[-80:]} [{tag}]"
     status = issue.get("verification_status")
-    prefix = {"confirmed": "Confirmed ", "unverified": "Unverified "}.get(status, "")
+    prefix = {"confirmed": "Confirmed ", "plausible": "Plausible ", "unverified": "Unverified "}.get(status, "")
     # Redacted whole, before clipping: a refused span cut at the limit would no longer match.
     title = fence(scanners.redact(prefix + issue["title"], withheld), 60 if compact else None)
     return f"- {fence(path)}:{issue['line']} — {severity.label(issue, withheld=withheld)}{title}. "
