@@ -1771,7 +1771,8 @@ class TierRequestTests(unittest.TestCase):
                     url=f"{self.gh.change_url(3)}#issuecomment-{comment}")
 
     def test_each_command_queues_its_tier_and_the_runner_receives_it(self):
-        notes = [self.note(81, "/review"), self.note(82, " /review-mid\n"), self.note(83, "/review-max"),
+        notes = [self.note(81, "/review"), self.note(82, " /review-mid\n"),
+                 self.note(83, "/review-max\n\n---\n_Signed by a tool._"),
                  self.note(84, "/review-maxx"), self.note(85, "/review-mid now")]
         self.assertEqual([discovery.is_request(self.gh, 3, note, self.since) for note in notes],
                          [True, True, True, False, False])

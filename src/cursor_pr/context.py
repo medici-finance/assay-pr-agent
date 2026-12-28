@@ -10,7 +10,7 @@ import re
 import subprocess
 import threading
 
-from .discovery import COMMANDS, F1_OFF, help_text
+from .discovery import COMMANDS, F1_OFF, command, help_text
 from .auto_preferences import is_receipt
 from .drift import git
 from . import more_findings
@@ -332,8 +332,11 @@ def earlier_comments(notes):
     """The change's conversation so far, newest last, each comment bounded."""
     rows = [note["body"].strip() for note in notes if isinstance(note.get("body"), str)]
     # Not the commands, and not what the reviewer itself answered them with.
-    # A comment that only starts like a command, such as /review or /help, is discussion, as it is to the poller.
-    rows = [body for body in rows if body and body not in COMMANDS and not is_review_summary(body)]
+    # A comment that only starts like a command, such as /help me, is discussion, as it is to the poller. So is what
+    # follows a command's line.
+    rows = [body.partition("\n")[2].strip() if command(body) in COMMANDS else body
+            for body in rows if not is_review_summary(body)]
+    rows = [body for body in rows if body]
     return "\n\n".join(f"## Comment {index}\n{body[:1500]}" for index, body in enumerate(rows[-10:], 1))
 
 

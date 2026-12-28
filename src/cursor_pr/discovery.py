@@ -40,7 +40,7 @@ NOTES_PER_TURN = 4
 NOTE_SECONDS = 15
 # An automatic review's fresh read of one change's conversation before each reservation and write.
 COMMAND_LIST_SECONDS = 15
-# A request is a comment holding exactly one of these commands. The value is the review tier, or
+# A request is a comment whose first line is exactly one of these commands. The value is the review tier, or
 # "visual" for the comment that explains the change instead of looking for defects in it, or
 # "security" for the advisory security review, which only projects with security_review accept.
 # "help" is the comment that lists these commands, which no model takes part in.
@@ -77,6 +77,12 @@ HELP = {
 HELP_HEADING = "Assay PR Agent commands"
 # The whole answer to /review-f1 where F1 is off. The comment can be public, so it says nothing of the setup.
 F1_OFF = f"F1 is switched off.\n\n{ATTRIBUTION}\n"
+
+
+def command(body):
+    """The line of a comment that can be a command: its first, without the space around it. What follows it, such as
+    the line a tool signs its comments with, is not read as a command."""
+    return body.strip().partition("\n")[0].rstrip()
 
 
 def retry_command(tier):
@@ -200,10 +206,10 @@ def is_request(project, number, note, since, commands=COMMANDS):
     live_policy = commands is COMMANDS and project.requester_policy == requester_access.FORGE_WRITE
     if (type(author) is not int or not 0 < author < 2**63 or (not live_policy and author not in project.requesters)
             or type(comment) is not int or not 0 < comment < 2**63 or not isinstance(note.get("body"), str)
-            or note["body"].strip() not in commands or not note.get("createdAt")
+            or command(note["body"]) not in commands or not note.get("createdAt")
             or note["createdAt"] != note.get("updatedAt")):
         return False
-    if (commands is COMMANDS and COMMANDS[note["body"].strip()] == "security"
+    if (commands is COMMANDS and COMMANDS[command(note["body"])] == "security"
             and not getattr(project, "security_review", False)):
         # Opt-in per project: elsewhere the command is an ordinary comment, never queued or answered.
         return False
@@ -348,7 +354,7 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
     listed = since.replace(microsecond=0)
     candidates = [note for note in notes if is_request(project, number, note, listed, auto_preferences.COMMANDS)
                   and 0 < note["databaseId"] < 2**63
-                  and not (settings_only and auto_preferences.COMMANDS[note["body"].strip()] == "auto-status")]
+                  and not (settings_only and auto_preferences.COMMANDS[command(note["body"])] == "auto-status")]
     thread = project.key, number
     if note_cursors is not None:
         # A single slow note can use this conversation's entire allotted verification time.
@@ -359,7 +365,7 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
         candidates = candidates[offset:] + candidates[:offset]
     # A status command changes no setting. It is read after the setting commands, so it never holds
     # back the reopening boundary, and one that runs out of time waits for the next pass.
-    candidates.sort(key=lambda note: auto_preferences.COMMANDS[note["body"].strip()] == "auto-status")
+    candidates.sort(key=lambda note: auto_preferences.COMMANDS[command(note["body"])] == "auto-status")
     sealed = interrupted = False
     unresolved = []  # Setting commands whose verification failed in this pass.
 
@@ -370,7 +376,7 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
             sealed = True
 
     for note in candidates:
-        status = auto_preferences.COMMANDS[note["body"].strip()] == "auto-status"
+        status = auto_preferences.COMMANDS[command(note["body"])] == "auto-status"
         if status:
             seal()
         if deadline is not None and time.monotonic() >= deadline:
@@ -394,7 +400,7 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
                     listed = datetime.fromisoformat(note["createdAt"]).timestamp()
                 except (TypeError, ValueError, KeyError):
                     listed = None
-                kind = auto_preferences.COMMANDS[note["body"].strip()]
+                kind = auto_preferences.COMMANDS[command(note["body"])]
                 # A command at or below the reopening boundary, before or after the boundary seals, may
                 # predate the closure and can only be undecided: it has a bounded number of tries, and a
                 # subscribe never holds the change back.
@@ -414,7 +420,7 @@ def auto_preference_commands(project, number, notes, db, since, *, acknowledge=F
                 continue
         else:
             created = datetime.fromisoformat(note["createdAt"]).timestamp()
-        kind = auto_preferences.COMMANDS[note["body"].strip()]
+        kind = auto_preferences.COMMANDS[command(note["body"])]
         changed |= auto_preferences.record(db, project, number, comment, kind, note["authorId"], created,
                                            acknowledge=acknowledge)
     # An unresolved command still matters unless the stored setting is certainly newer than it.
@@ -476,7 +482,7 @@ def shepherd_commands(queue, project, number, notes, since, complete):
                 continue
             if posted is None:
                 continue
-        verified.append((note["databaseId"], note["authorId"], note["body"].strip()))
+        verified.append((note["databaseId"], note["authorId"], command(note["body"])))
         created[note["databaseId"]] = posted
     if not complete:
         # An unread command could be a stop. Apply known stops, defer starts until a complete read.
@@ -521,7 +527,7 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
         if not public:
             jobs.enqueue(project.key, number, comment, "ignored")
             return False
-    tier = COMMANDS[note["body"].strip()]
+    tier = COMMANDS[command(note["body"])]
     if tier == "default":
         tier = project.default_tier
     # Marked by the cycle once the reading is done, within a time budget: see Acknowledgement.mark.
@@ -734,7 +740,7 @@ def poll_project(project, jobs, since, ack=None, idle=None, *, shepherd=None, re
             for note in notes:
                 if not is_request(project, number, note, since):
                     continue
-                tier = COMMANDS[note["body"].strip()]
+                tier = COMMANDS[command(note["body"])]
                 if tier in auto_preferences.KINDS:
                     continue
                 comment = note["databaseId"]
