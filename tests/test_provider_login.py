@@ -35,10 +35,14 @@ answer = json.dumps({'review':{'key_issues_to_review':[]}})
 if name == 'codex':
     assert args[0]=='exec' and '--ephemeral' in args
     Path(args[args.index('--output-last-message')+1]).write_text(answer)
+    effort = [arg for arg in args if arg.startswith('model_reasoning_effort=')]
+    (home / 'efforts').open('a').write(json.dumps(effort) + '\\n')
     print(json.dumps({'type':'turn.completed'}))
 else:
     assert args[0]=='-p' and '--safe-mode' in args and '--bare' not in args
     assert args[args.index('--tools')+1]=='' and args[args.index('--max-turns')+1]=='1'
+    effort = args[args.index('--effort')+1:][:1] if '--effort' in args else []
+    (home / 'efforts').open('a').write(json.dumps(effort) + '\\n')
     print(json.dumps(dict(type='result',subtype='success',is_error=False,result=answer)))
 """
         with tempfile.TemporaryDirectory() as tmp:
@@ -61,6 +65,12 @@ else:
                         setup.check_login(directory)
                         self.assertEqual(engine.invoke("fixture patch", None, {})["findings"], [])
                         self.assertEqual((auth/provider/"fixture-session").read_text(), "login\n")
+                        # An effort is asked for only when named, and Codex gets one every model takes.
+                        for effort in ("high", "xhigh"):
+                            engine.invoke("fixture patch", None, {}, effort=effort)
+                        self.assertEqual([json.loads(line) for line in (auth/provider/"efforts").read_text().splitlines()],
+                                         {"claude": [[], ["high"], ["xhigh"]],
+                                          "codex": [[]] + 2 * [['model_reasoning_effort="high"']]}[provider])
                         with patch("sys.stdin.isatty", return_value=True):
                             setup.check_login(directory, interactive=True, force=True)
                         self.assertEqual((auth/provider/"fixture-session").read_text(), "login\nlogin\n")

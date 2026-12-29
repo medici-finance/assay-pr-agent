@@ -28,12 +28,12 @@ def add_history(files, checks, packed, estimate, limit, dropped, advisories, *, 
     return packed, estimate
 
 
-def fit(files, checks, limit, cap=MAX_FINDINGS, *, title="", description="", focus="", advisories=(), rendered=None,
-        scoped=False, commit_messages=False, description_truncated=False, model=None):
+def fit(files, checks, limit, cap=MAX_FINDINGS, *, title="", description="", focus="", brief="", advisories=(),
+        rendered=None, scoped=False, commit_messages=False, description_truncated=False, model=None):
     """Fill the prompt with reviewable patches first and use spare space for history."""
     if rendered is None:
         rendered = render_sections(files)
-    options = dict(max_findings=cap, focus=focus, rendered=rendered, scoped=scoped,
+    options = dict(max_findings=cap, focus=focus, brief=brief, rendered=rendered, scoped=scoped,
                    commit_messages=commit_messages, description_truncated=description_truncated)
     if advisories:
         original = pack(files, checks, title=title, description=description, advisories=advisories, **options)
@@ -194,13 +194,13 @@ def shown_description(kind, fates):
     return "truncated" if kind == "author" and state == "truncated" else kind
 
 
-def with_context(files, checks, packed, estimated, dropped, limit, cap, names, raw, *, rendered, focus="",
+def with_context(files, checks, packed, estimated, dropped, limit, cap, names, raw, *, rendered, focus="", brief="",
                  scoped=False, description_kind="", model=None):
     """Fit tier-specific context to an already selected scope."""
     room = limit - (120 if focus else 80)
     allowance = tuple(room - count for count in token_counts(packed[0], model))
     text, fates = context.assemble(names, raw, allowance, model=model)
-    options = dict(max_findings=cap, focus=focus, rendered=rendered, scoped=scoped)
+    options = dict(max_findings=cap, focus=focus, brief=brief, rendered=rendered, scoped=scoped)
     baseline = estimated
     if text:
         skipped = frozenset(dropped)

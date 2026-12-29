@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, monthly_budget, publication, review_rules, settings, setup, source
+from cursor_pr import cli, engine, monthly_budget, publication, review_rules, settings, setup, source
 from cursor_pr.config import project_from
 from cursor_pr.poll import review_options
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
@@ -137,9 +137,12 @@ class ProposedGuidanceTests(unittest.TestCase):
 
     def test_proposed_rules_never_reach_a_decisive_prompt(self):
         self.propose()
-        _, report = self.check("--proposed-guidance-pass", "--path", "src/app.py", "--tier", "mid")
+        with patch.object(engine, "invoke", side_effect=engine.invoke) as invoke:
+            _, report = self.check("--proposed-guidance-pass", "--path", "src/app.py", "--tier", "mid")
         kinds = [kind for kind, _ in self.prompts()]
         self.assertEqual(kinds, ["review", "verification", "proposed"])
+        # The advisory pass thinks as hard as the pass it copies, so that only the rules differ.
+        self.assertEqual([call.kwargs["effort"] for call in invoke.call_args_list], ["xhigh", "high", "xhigh"])
         for kind, prompt in self.prompts():
             if kind == "proposed":
                 self.assertIn("HEAD RULE", prompt)
