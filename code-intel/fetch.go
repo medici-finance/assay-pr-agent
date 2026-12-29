@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -584,9 +585,8 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	// back to the end of the list once, with the use read again. A candidate whose repository is
 	// busy (its fetch runs, or a snapshot is read from it) is passed over and bars nothing: the
 	// pass goes on to the next candidate, which may be used more recently than it. When only
-	// those that went back are left, a single walk in refreshed order keeps the oldest eligible
-	// clone seen under lock until the next listed use cannot beat it. Each candidate is visited
-	// at most twice.
+	// those that went back are left, reclaimDeferred walks them once, in the order of the use read
+	// again, and takes the oldest it could. Each candidate is visited at most twice.
 	remaining := inUse
 	deferred := map[string]bool{}                  // those that went back, to the end of the list
 	var oldest time.Time                           // the earliest use read again, of those that went back
@@ -652,40 +652,44 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	return reclaimUnsure
 }
 
-// reclaimDeferred holds the best eligible clone's repository lock while inspecting the next
-// candidate. The requester's lock is already held, and both formats can use the same lock.
+// reclaimDeferred takes the least recently used of the clones that went back, given in the order
+// of the use read again. It reads each one's use once more under its repository's lock, and keeps
+// every clone it could take, with that lock, until it has taken one: an older one that cannot be
+// removed after all leaves the next. It reads no further once the next listed use cannot beat the
+// oldest it keeps, and only tries the locks, so it waits for nothing while it holds them. The
+// requester's own lock is held already, and a repository's two clones share one.
 func (f *Fetcher) reclaimDeferred(ctx context.Context, remaining []cloneDir, requester string, state func() reclaimResult, took *bool) reclaimResult {
-	var best cloneDir
-	var releaseBest func()
-	defer func() {
-		if releaseBest != nil {
-			releaseBest()
+	var eligible []cloneDir   // the least recently used last
+	held := map[string]bool{} // the repositories whose lock is taken here
+	release := func() {
+		for repo := range held {
+			<-f.locks[repo]
 		}
-	}()
+		clear(held)
+	}
+	defer release()
 
-	for best.dir != "" || len(remaining) > 0 {
+	for len(eligible) > 0 || len(remaining) > 0 {
 		if ctx.Err() != nil {
 			return reclaimCanceled
 		}
 		if s := state(); s != reclaimInside {
 			return s
 		}
-		if best.dir != "" && (len(remaining) == 0 || !remaining[0].used.Before(best.used)) {
+		if last := len(eligible) - 1; last >= 0 && (len(remaining) == 0 || !remaining[0].used.Before(eligible[last].used)) {
+			best := eligible[last]
+			eligible = eligible[:last]
 			gone, dropped, unsure := f.detachUnread(best.dir, true, best.repo != requester)
-			if releaseBest != nil {
-				releaseBest()
-				releaseBest = nil
-			}
 			if unsure {
 				return reclaimUnsure
 			}
 			if dropped {
+				release() // the clone is renamed away: no repository need wait for the removal
 				f.removeDetached(gone)
 				f.logf("removed the least recently used clone of %s, for the clones volume's reserve", best.repo)
 				*took = true
 				return reclaimInside
 			}
-			best = cloneDir{}
 			continue
 		}
 
@@ -694,39 +698,34 @@ func (f *Fetcher) reclaimDeferred(ctx context.Context, remaining []cloneDir, req
 		if f.beforeTake != nil {
 			f.beforeTake()
 		}
-		sharesBest := best.dir != "" && c.repo == best.repo
-		var release func()
-		if c.repo != requester && !sharesBest {
-			lock := f.locks[c.repo]
+		locked := c.repo == requester || held[c.repo]
+		if !locked {
 			select {
-			case lock <- struct{}{}:
-				release = func() { <-lock }
+			case f.locks[c.repo] <- struct{}{}:
 			default:
 				continue
 			}
 		}
-		info, err := lstat(c.dir)
-		if err == nil && info.IsDir() && (best.dir == "" || info.ModTime().Before(best.used)) {
-			f.mu.Lock()
-			eligible := f.readers[c.dir] == 0 && (c.repo == requester || marked(c.dir))
-			f.mu.Unlock()
-			if eligible {
-				if !sharesBest {
-					if releaseBest != nil {
-						releaseBest()
-					}
-					releaseBest = release
-				}
-				c.used = info.ModTime()
-				best = c
-				continue
+		if info, err := lstat(c.dir); err == nil && info.IsDir() && f.takeable(c, requester) {
+			if !locked {
+				held[c.repo] = true
 			}
-		}
-		if release != nil {
-			release()
+			c.used = info.ModTime()
+			at := sort.Search(len(eligible), func(i int) bool { return !eligible[i].used.After(c.used) })
+			eligible = slices.Insert(eligible, at, c)
+		} else if !locked {
+			<-f.locks[c.repo]
 		}
 	}
 	return reclaimInside
+}
+
+// takeable reports whether no snapshot is read from the clone, and whether it carries the
+// service's marker if it is not the requester's own. The caller holds its repository's lock.
+func (f *Fetcher) takeable(c cloneDir, requester string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readers[c.dir] == 0 && (c.repo == requester || marked(c.dir))
 }
 
 // dropRetired removes every clone of no configured repository: after a fetch killed for the
