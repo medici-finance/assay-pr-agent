@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -584,45 +585,45 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	// back to the end of the list once, with the use read again. A candidate whose repository is
 	// busy (its fetch runs, or a snapshot is read from it) is passed over and bars nothing: the
 	// pass goes on to the next candidate, which may be used more recently than it. When only
-	// those that went back are left, they are put in the order of the use read once, and the
-	// first is taken without a further check, so this ends. Each candidate is visited at most
-	// twice, however many there are.
+	// those that went back are left, reclaimDeferred walks them once, in the order of the use read
+	// again, and takes the oldest it could. Each candidate is visited at most twice.
 	remaining := inUse
 	deferred := map[string]bool{}                  // those that went back, to the end of the list
 	var oldest time.Time                           // the earliest use read again, of those that went back
-	ordered := false                               // those that went back are in the order of the use read
 	for len(remaining) > 0 && !stopped && !*took { // one per request: then none would be taken
 		if ctx.Err() != nil {
 			stopped = true
 			break
 		}
+		if deferred[remaining[0].dir] { // only those that went back are left
+			sort.SliceStable(remaining, func(i, j int) bool { return remaining[i].used.Before(remaining[j].used) })
+			s := f.reclaimDeferred(ctx, remaining, owner[keep], state, took)
+			if s == reclaimUnsure || s == reclaimOut {
+				return s
+			}
+			stopped = s == reclaimCanceled
+			break
+		}
 		if state() != reclaimInside {
 			break // the last answer below sees a fetch that runs meanwhile too
-		}
-		if !ordered && deferred[remaining[0].dir] { // only those that went back are left
-			sort.SliceStable(remaining, func(i, j int) bool { return remaining[i].used.Before(remaining[j].used) })
-			ordered = true
 		}
 		c := remaining[0]
 		remaining = remaining[1:]
 		if f.beforeTake != nil {
 			f.beforeTake()
 		}
-		// The next candidate's use as listed, or the earliest read again, whichever is older;
-		// none for the last or for a second turn.
+		// The next candidate's use as listed, or the earliest read again, whichever is older.
 		var bar time.Time
-		if !deferred[c.dir] {
-			if len(remaining) > 0 {
-				bar = remaining[0].used
-			}
-			if !oldest.IsZero() && (bar.IsZero() || oldest.Before(bar)) {
-				bar = oldest
-			}
+		if len(remaining) > 0 {
+			bar = remaining[0].used
+		}
+		if !oldest.IsZero() && (bar.IsZero() || oldest.Before(bar)) {
+			bar = oldest
 		}
 		dropped, unsure, passed, used := f.dropIdle(c.repo, c.dir, bar, c.repo == owner[keep])
 		switch {
 		case passed && used.IsZero(): // its repository is busy: not tried again in this pass
-		case passed && !deferred[c.dir]: // used since the listing: it goes back once
+		case passed: // used since the listing: it goes back once
 			deferred[c.dir] = true
 			c.used = used
 			if oldest.IsZero() || used.Before(oldest) {
@@ -649,6 +650,82 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		return s
 	}
 	return reclaimUnsure
+}
+
+// reclaimDeferred takes the least recently used of the clones that went back, given in the order
+// of the use read again. It reads each one's use once more under its repository's lock, and keeps
+// every clone it could take, with that lock, until it has taken one: an older one that cannot be
+// removed after all leaves the next. It reads no further once the next listed use cannot beat the
+// oldest it keeps, and only tries the locks, so it waits for nothing while it holds them. The
+// requester's own lock is held already, and a repository's two clones share one.
+func (f *Fetcher) reclaimDeferred(ctx context.Context, remaining []cloneDir, requester string, state func() reclaimResult, took *bool) reclaimResult {
+	var eligible []cloneDir   // the least recently used last
+	held := map[string]bool{} // the repositories whose lock is taken here
+	release := func() {
+		for repo := range held {
+			<-f.locks[repo]
+		}
+		clear(held)
+	}
+	defer release()
+
+	for len(eligible) > 0 || len(remaining) > 0 {
+		if ctx.Err() != nil {
+			return reclaimCanceled
+		}
+		if s := state(); s != reclaimInside {
+			return s
+		}
+		if last := len(eligible) - 1; last >= 0 && (len(remaining) == 0 || !remaining[0].used.Before(eligible[last].used)) {
+			best := eligible[last]
+			eligible = eligible[:last]
+			gone, dropped, unsure := f.detachUnread(best.dir, true, best.repo != requester)
+			if unsure {
+				return reclaimUnsure
+			}
+			if dropped {
+				release() // the clone is renamed away: no repository need wait for the removal
+				f.removeDetached(gone)
+				f.logf("removed the least recently used clone of %s, for the clones volume's reserve", best.repo)
+				*took = true
+				return reclaimInside
+			}
+			continue
+		}
+
+		c := remaining[0]
+		remaining = remaining[1:]
+		if f.beforeTake != nil {
+			f.beforeTake()
+		}
+		locked := c.repo == requester || held[c.repo]
+		if !locked {
+			select {
+			case f.locks[c.repo] <- struct{}{}:
+			default:
+				continue
+			}
+		}
+		if info, err := lstat(c.dir); err == nil && info.IsDir() && f.takeable(c, requester) {
+			if !locked {
+				held[c.repo] = true
+			}
+			c.used = info.ModTime()
+			at := sort.Search(len(eligible), func(i int) bool { return !eligible[i].used.After(c.used) })
+			eligible = slices.Insert(eligible, at, c)
+		} else if !locked {
+			<-f.locks[c.repo]
+		}
+	}
+	return reclaimInside
+}
+
+// takeable reports whether no snapshot is read from the clone, and whether it carries the
+// service's marker if it is not the requester's own. The caller holds its repository's lock.
+func (f *Fetcher) takeable(c cloneDir, requester string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readers[c.dir] == 0 && (c.repo == requester || marked(c.dir))
 }
 
 // dropRetired removes every clone of no configured repository: after a fetch killed for the

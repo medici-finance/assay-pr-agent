@@ -1591,6 +1591,102 @@ func TestAReclaimTakesTheLeastRecentlyUsedOfThoseThatWentBack(t *testing.T) {
 	}
 }
 
+// wentBack is a fetcher whose candidates b, c and d all go back to the end of the list: each is
+// used after the listing, b three minutes ago, c two and d one. It returns their directories, and
+// calls second before each candidate's second turn, with the number of that turn from 1.
+func wentBack(t *testing.T, second func(dirs []string, turn int)) (f *Fetcher, a Repo, prSHA string, dirs []string) {
+	t.Helper()
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a = Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ = testFetcher(t, a)
+	f.repos = Repos{a.Name: a}
+	for i, name := range []string{"b", "c", "d"} {
+		r := Repo{Name: name, Remote: "file://" + bare}
+		f.repos[r.Name] = r
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+		dir := ClonePath(f.root, r, false)
+		usedAgo(t, dir, time.Duration(4-i)*time.Hour)
+		dirs = append(dirs, dir)
+	}
+	f.minFree = 1 << 20
+	f.free = fullWhile(dirs...)
+	taken := 0
+	f.beforeTake = func() {
+		if taken++; taken == 1 {
+			for i, dir := range dirs {
+				usedAgo(t, dir, time.Duration(3-i)*time.Minute)
+			}
+		}
+		if taken > len(dirs) {
+			second(dirs, taken-len(dirs))
+		}
+	}
+	return f, a, prSHA, dirs
+}
+
+func usedAgo(t *testing.T, dir string, ago time.Duration) {
+	t.Helper()
+	at := time.Now().Add(-ago)
+	if err := os.Chtimes(dir, at, at); err != nil {
+		t.Error(err)
+	}
+}
+
+// onlyTaken fails unless dirs[taken] is the one clone removed, and every lock is free again.
+func onlyTaken(t *testing.T, f *Fetcher, dirs []string, taken int) {
+	t.Helper()
+	for i, dir := range dirs {
+		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) != (i == taken) {
+			t.Errorf("clone %d: %v, want only clone %d removed", i, err, taken)
+		}
+	}
+	for repo, lock := range f.locks {
+		if len(lock) != 0 {
+			t.Errorf("the lock of %s is still held", repo)
+		}
+	}
+}
+
+// Of those that went back, the first is used once more before its second turn: the next, now
+// the least recently used, is taken in its place.
+func TestADeferredCloneUsedOnceMoreIsNotTakenOverAnOlderOne(t *testing.T) {
+	f, a, prSHA, dirs := wentBack(t, func(dirs []string, turn int) {
+		if turn == 1 {
+			usedAgo(t, dirs[0], 0)
+		}
+	})
+	f.Ensure(context.Background(), a, prSHA)
+	onlyTaken(t, f, dirs, 1)
+}
+
+// The least recently used of those that went back cannot be removed after all (its marker goes
+// once it was found takeable; a rename that fails ends the same way). The ones read before it are
+// still there to take, the least recently used first, so the request finds the room there is.
+func TestADeferredCloneThatCannotBeRemovedLeavesTheNext(t *testing.T) {
+	turns := 0
+	f, a, prSHA, dirs := wentBack(t, func(dirs []string, turn int) {
+		turns = turn
+		if turn <= 2 { // b and then c are used again, c less recently: d is now the oldest
+			usedAgo(t, dirs[turn-1], time.Duration(10*(turn-1))*time.Second)
+		}
+	})
+	full := f.free
+	f.free = func(root string) (uint64, error) {
+		if turns == 3 { // read after d was found takeable, before it is taken
+			os.Remove(filepath.Join(dirs[2], cloneMarker))
+		}
+		return full(root)
+	}
+	f.Ensure(context.Background(), a, prSHA)
+	if turns != 3 {
+		t.Fatalf("%d second turns, want one for each of the three", turns)
+	}
+	onlyTaken(t, f, dirs, 1)
+}
+
 // A candidate whose repository is busy (its fetch runs, or a snapshot is read from it) is passed
 // over and the pass goes on to the next candidate, as it always did: a busy clone's use as
 // listed bars nothing. So the least recently used clone busy, the next idle one is the room
