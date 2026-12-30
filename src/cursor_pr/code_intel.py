@@ -17,7 +17,7 @@ import time
 import httpx
 
 from . import code_intel_warm as warm
-from .context import DEFINITION, blob, file_lines, live, numbered, symbols
+from .context import DEFINITION, blob, file_lines, live, numbered
 from .engine import rank
 from .source import hunks
 
@@ -35,6 +35,7 @@ MAX_SITES = 6
 MAX_DEFINITIONS = 15
 MAX_BODY = 40
 MAX_PLACES = 4
+MAX_FILES = 24
 MAX_LINE = 2000
 WORKERS = 4
 SHOWN_RADIUS = 25  # What context.surrounding already shows around each hunk.
@@ -42,7 +43,15 @@ UTF16 = (".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".
 LANGUAGES = (*UTF16, ".go", ".java", ".rs")
 NAME = re.compile(r"[^\W\d]\w*")
 QUALIFIED = "_.:?"  # What joins a name to its receiver, beside letters and digits.
-IMPORT = re.compile(r"\s*(?:import|from|use|pub use|package|export\s+(?:\*|\{[^}]*\})\s+from|(?:const|let|var)\s.*\brequire)\b")
+IMPORT = re.compile(r"""\s*(?:import[\s{*"']|from\s+\S+\s+import\b|(?:pub(?:\([\w:\s]+\))?\s+)?use\s+[\w:{*]|package\s+[\w.]+;?\s*$|"""
+                    r"""export\s+(?:\*|\{[^}]*\})\s+from\b|(?:const|let|var)\s.*\brequire\b)""")
+COMMENT = re.compile(r"\s*(?:#(?!\[)|//|/\*|\*(?:\s|/|$))")
+# Words of the languages themselves: asking where they are defined only takes a place from a name.
+KEYWORDS = frozenset("""and as assert async await bool break catch class const continue def defer del do elif else enum except
+    export extends false False final finally float fn for from func function if impl implements import in
+    int interface is lambda let long mod mut new nil None not null or pass private protected pub public
+    raise return self Self static str struct super switch this throw throws trait true True try typeof
+    undefined var void where while with yield""".split())
 # A line that can stand between an import statement's first line and its last.
 IMPORTED = re.compile(r"[\s\w$:,{}*./'\"#-]*")
 ABOVE = re.compile(r"\s*(?:#|//|/\*|\*|@)")
@@ -189,6 +198,18 @@ def runs(rows):
         yield start, rows[start:]
 
 
+def statement_end(lines, line):
+    """The last line of a value that opens on this line and closes at the same indentation, else the line itself."""
+    if not lines[line - 1].rstrip().endswith(("(", "[", "{", "=", ",")):
+        return line
+    depth = len(lines[line - 1]) - len(lines[line - 1].lstrip())
+    for number in range(line + 1, min(len(lines), line + 400) + 1):
+        text = lines[number - 1].strip()
+        if text and len(lines[number - 1]) - len(lines[number - 1].lstrip()) <= depth:
+            return number if text[0] in ")]}" else number - 1
+    return line
+
+
 def in_import(lines, line):
     """Whether a line is an import, or one name of an import statement that spans lines."""
     text = lines[line - 1]
@@ -208,16 +229,15 @@ class Evidence:
 
     def __init__(self, service, repo, head, files):
         self.service, self.repo, self.head = service, repo, head
-        self.deadline, self.late = time.monotonic() + ASK_SECONDS, False
-        self.changed = files
+        began = time.monotonic()
+        # The names come first and are many: they leave half the time to the uses and definitions they lead to.
+        self.halfway, self.deadline, self.late = began + ASK_SECONDS / 2, began + ASK_SECONDS, False
         self.files = [file for file in live(files) if file.path.endswith(LANGUAGES)]
         self.texts, self.near = {}, {}
         self.names = {}  # Changed symbol: its name, in the order found.
         self.relied = {}  # Symbol the change uses: where it is defined.
         self.sites = {}  # Changed symbol: its uses outside what the prompt already shows.
         self.more = set()  # Changed symbols with more uses than are shown.
-        self.complete = set()  # Changed symbols whose uses the index lists in full.
-        self.removed = set()  # Names a file no longer defines: their uses resolve to no changed symbol.
         questions = self.questions()
         with ThreadPoolExecutor(WORKERS) as pool:
             answers = list(pool.map(self.first, questions))
@@ -237,8 +257,8 @@ class Evidence:
             bodies = pool.map(lambda symbol: self.body(symbol, self.relied[symbol]), wanted)
             self.bodies = [body for body in bodies if body]
 
-    def ask(self, kind, **question):
-        answer = self.service.ask(kind, self.deadline, **question)
+    def ask(self, kind, deadline=None, **question):
+        answer = self.service.ask(kind, deadline or self.deadline, **question)
         if answer is None:
             self.late = True
         return answer
@@ -250,10 +270,12 @@ class Evidence:
         return self.texts[path]
 
     def questions(self):
-        """(kind, file, name, positions): the definition around each edit, and each name an added line uses."""
+        """(kind, file, name, positions): the definition around each edit, and each name an added line uses.
+
+        The kind "removed" is an "enclosing" question about the line after lines that went."""
         around, used = [], []
         for file in self.files:
-            lines, near, names, defined = self.lines(file.path), set(), {}, Counter()
+            lines, near, names = self.lines(file.path), set(), {}
             for hunk in hunks(file):
                 rows = list(hunk)
                 for row in rows:
@@ -261,20 +283,17 @@ class Evidence:
                         near.update(range(row.target_line_no - SHOWN_RADIUS, row.target_line_no + SHOWN_RADIUS + 1))
                 for start, run in runs(rows):
                     added = [row for row in run if row.is_added and row.target_line_no <= len(lines)]
-                    for row in run:
-                        if match := DEFINITION.match(row.value):
-                            defined[match[1]] += 1 if row.is_added else -1
                     if added:
                         edits = [row.target_line_no for row in added if row is added[0] or DEFINITION.match(row.value)]
                     elif any(DEFINITION.match(row.value) for row in run):
                         edits = []  # A whole definition went: the line that follows belongs to its neighbour.
                     else:
                         edits = [row.target_line_no for row in rows[start + len(run):][:1] if row.target_line_no]
-                    around.extend(("enclosing", file, None, ((line, None),)) for line in edits if line <= len(lines))
+                    kind = "enclosing" if added else "removed"
+                    around.extend((kind, file, None, ((line, None),)) for line in edits if line <= len(lines))
                     for row in added:
                         self.uses(file.path, row.target_line_no, lines[row.target_line_no - 1], names)
             self.near[file.path] = near
-            self.removed.update(name for name, count in defined.items() if count < 0)
             used.append([("definition", file, name, tuple(spots)) for (_, name), spots in names.items()])
         around = around[:MAX_QUESTIONS // 4]
         # One name from each file in turn, so that a large file cannot take every question.
@@ -284,9 +303,11 @@ class Evidence:
     def uses(self, path, line, text, names):
         """Note where a line uses each name. One name behind one receiver is one question for the file, with a few
         places to ask it at: the first may be in a comment or a string, where the index has nothing."""
-        if len(text) > MAX_LINE:
-            return  # Generated or minified.
+        if len(text) > MAX_LINE or COMMENT.match(text):
+            return  # Generated or minified, or prose.
         for match in NAME.finditer(text):
+            if match[0] in KEYWORDS:
+                continue
             start = match.start()
             while start and (text[start - 1].isalnum() or text[start - 1] in QUALIFIED):
                 start -= 1
@@ -299,8 +320,10 @@ class Evidence:
         kind, file, _, spots = question
         answer, line = None, None
         for line, at in spots:
-            answer = self.ask(kind, path=file.path, line=line, **({"column": at} if at else {}))
-            if answer is None or answer.get("status") != "not_found":
+            answer = self.ask("enclosing" if kind == "removed" else kind, self.halfway, path=file.path, line=line, **({"column": at} if at else {}))
+            # rust-analyzer gives a place it knows nothing about the module that holds it.
+            unknown = answer and (answer.get("status") == "not_found" or str(answer.get("symbol"))[-1:] in ("/", ":"))
+            if not unknown:
                 break
         return answer, line
 
@@ -308,8 +331,10 @@ class Evidence:
         symbol = symbol_of(answer)
         if symbol is None:
             return
-        if kind == "enclosing":
-            if symbol not in self.names and extent_of(answer):
+        if kind != "definition":
+            extent = extent_of(answer)
+            # A definition that starts right after the removed lines is their neighbour, and unchanged.
+            if extent and symbol not in self.names and (kind == "enclosing" or extent[1] < line):
                 self.names[symbol] = name_of(symbol)
             return
         spots = places(answer)
@@ -320,16 +345,19 @@ class Evidence:
 
     def outside(self, symbol, answer):
         """Uses the prompt does not already show: first one for each file, source before tests."""
-        used = places(answer)
-        if used and not answer.get("incomplete"):
-            self.complete.add(symbol)
+        used = [spot for spot in dict.fromkeys((path, line) for path, line, _, _ in places(answer))
+                if spot[1] not in self.near.get(spot[0], ())]
+        # A common helper has many users: only a few files are read to find the uses to show.
+        read = set(sorted({path for path, _ in used}, key=lambda path: (-rank(path), path))[:MAX_FILES])
+        if answer and answer.get("truncated") or any(path not in read for path, _ in used):
+            self.more.add(symbol)
         turn, order = Counter(), []
-        for path, line in dict.fromkeys((path, line) for path, line, _, _ in used):
-            if line not in self.near.get(path, ()):
+        for path, line in used:
+            if path in read:
                 order.append((-rank(path), turn[path], path, line))
                 turn[path] += 1
         rows = []
-        for _, _, path, line in sorted(order):  # Read only as far as needed: a common helper has many users.
+        for _, _, path, line in sorted(order):
             if len(rows) == MAX_SITES:
                 self.more.add(symbol)
                 break
@@ -337,13 +365,6 @@ class Evidence:
             if line <= len(lines) and not in_import(lines, line):
                 rows.append((path, line))
         return rows
-
-    def left(self):
-        """The changed names a name search still has to look for: removed ones, and those of which the index lists
-        no use, or not all, for some symbol of that name."""
-        partial = {name for symbol, name in self.names.items() if symbol not in self.complete}
-        settled = set(self.names.values()) - partial - self.removed
-        return [name for name in symbols(self.changed) if name not in settled]
 
     def body(self, symbol, spot):
         """(path, first, last, whole) of a definition, with the comment above it."""
@@ -358,7 +379,7 @@ class Evidence:
         if extent and extent[0] == path and extent[1] <= line:
             first, whole = extent[1], min(extent[3], len(lines))
         else:
-            first, whole = line, line
+            first, whole = line, statement_end(lines, line)
         for _ in range(8):
             if first < 2 or not ABOVE.match(lines[first - 2]):
                 break
@@ -366,8 +387,8 @@ class Evidence:
         return path, first, min(whole, max(line, first) + MAX_BODY - 1), whole
 
     def call_sites(self, radius):
-        """The uses of each changed symbol outside the shown code."""
-        parts, taken = [], set()
+        """(text, the (path, line) places it shows): the uses of each changed symbol outside the shown code."""
+        parts, taken, shown = [], set(), set()
         for symbol, rows in self.sites.items():
             for path, line in rows:
                 lines = self.lines(path)
@@ -375,10 +396,11 @@ class Evidence:
                 if (path, first) in taken:
                     continue
                 taken.add((path, first))
+                shown.update((path, number) for number in range(first, last + 1))
                 more = " (it has more uses)" if symbol in self.more else ""
                 parts.append(f"## Use of {self.names[symbol]} in {path} at line {line}{more}\n"
                              + numbered(lines[first - 1:last], first))
-        return "\n\n".join(parts)
+        return "\n\n".join(parts), shown
 
     def definitions(self):
         """The unchanged definitions that the added lines use, which nothing else in the prompt shows."""

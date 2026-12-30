@@ -150,10 +150,11 @@ class CodeIntelTests(unittest.TestCase):
         raw = self.raw(intel=found, asked=True)
         self.assertIn(f"## Use of price in caller.py at line {self.called}\n", raw["call sites"])
         self.assertIn(f"{self.called}:     return sum(price(key) for key in keys)", raw["call sites"])
-        # Neither the import line nor the name search's hit in a text file.
-        self.assertNotIn("1: from app import price", raw["call sites"])
-        self.assertNotIn("notes.txt", raw["call sites"])
-        self.assertIn("notes.txt", self.raw()["call sites"])
+        # The index's uses come first. The name search adds what they do not show, and does not repeat them.
+        first, rest = raw["call sites"].split("## Uses of price\n")
+        self.assertNotIn("from app import price", first)
+        self.assertEqual(rest, f"app.py:5: {AFTER.split(chr(10))[4].strip()}\ncaller.py:1: from app import price\nnotes.txt:1: price list")
+        self.assertIn(f"caller.py:{self.called}:", self.raw()["call sites"])
         # The definition comes with the comment above it, and columns count UTF-16 units past the accent.
         self.assertEqual(raw[context.DEFINITIONS].split("\n")[1:3],
                          [f"{self.defined - 1}: # Returns None when the key is missing.", f"{self.defined}: def find(key):"])
@@ -177,15 +178,14 @@ class CodeIntelTests(unittest.TestCase):
         with patch.object(code_intel, "MAX_DEFINITIONS", 1):
             self.assertEqual(found.definitions(), parts[0])
 
-    def test_a_name_the_index_has_no_use_of_stays_with_the_name_search(self):
-        for answer in ({"status": "ok", "symbol": PRICE}, {"status": "not_indexed"},
-                       {"status": "ok", "symbol": PRICE, "incomplete": ["go"],
-                        "results": [spot("caller.py", self.called, 16)]}):
+    def test_the_name_search_runs_whatever_the_index_answers(self):
+        plain = self.raw()["call sites"]
+        for answer in ({"status": "ok", "symbol": PRICE}, {"status": "not_indexed"}, {"status": "not_found"}):
             with self.subTest(answer=answer):
                 self.server.states = ["ready"]
                 self.server.answer = lambda kind, question: answer if kind == "references" else self.answer(kind, question)
                 found, _ = self.gather()
-                self.assertIn("## Uses of price\n", self.raw(intel=found, asked=True)["call sites"])
+                self.assertEqual(self.raw(intel=found, asked=True)["call sites"], plain)
 
     def test_without_an_index_the_review_keeps_its_name_search_and_says_so(self):
         plain = self.raw()["call sites"]
@@ -256,25 +256,28 @@ class CodeIntelTests(unittest.TestCase):
         def answer(kind, question):
             if kind == "definition" and question["path"] == "app.py":
                 return ({"status": "ok", "symbol": FIND, "results": [spot("library.py", self.defined, 5)]}
-                        if (question["line"], question["column"]) == (8, 12) else {"status": "not_found"})
+                        if (question["line"], question["column"]) == (8, 12) else nothing)
             return self.answer(kind, question)
 
-        self.server.answer = answer
-        found, _ = self.gather()
-        self.assertIn("## Defined in library.py", found.definitions())
+        for nothing in ({"status": "not_found"}, {"status": "ok", "symbol": "rust-analyzer cargo app 1 lib/",
+                                                  "results": [spot("app.py", 1)]}):
+            with self.subTest(nothing=nothing):
+                self.server.states = ["ready"]
+                self.server.answer = answer
+                found, _ = self.gather()
+                self.assertIn("## Defined in library.py", found.definitions())
 
-    def test_a_name_that_moved_or_that_two_symbols_share_keeps_the_name_search(self):
+    def test_a_function_that_moved_keeps_the_callers_it_left_behind(self):
         # The index lists a use of the new `price`; a caller of the one that went resolves to nothing.
+        self.write("stale.py", "import app\n\n\nprint(app.price(1))\n")
         base = self.commit("app.py", BEFORE)
-        self.write("app.py", "from library import find\n")
+        self.git("rm", "-q", "app.py")
         self.head = self.commit("prices.py", AFTER)
         self.files = local_change(self.root, base, self.head).files
         found, _ = self.gather()
-        self.assertEqual(found.left(), ["price"])
-        found.removed = set()
-        self.assertEqual(found.left(), [])
-        found.names["scip-python python app 1 other/price()."] = "price"
-        self.assertEqual(found.left(), ["price"])
+        uses = self.raw(intel=found, asked=True)["call sites"]
+        self.assertIn(f"## Use of price in caller.py at line {self.called}\n", uses)
+        self.assertIn("stale.py:4: print(app.price(1))", uses)
 
     def test_running_out_of_time_is_reported_and_leaves_the_name_search(self):
         for slow, uses in (("references", 0), ("enclosing-body", 1)):
@@ -287,13 +290,14 @@ class CodeIntelTests(unittest.TestCase):
                 self.assertEqual((row["state"], row["reason"], row["uses"]), ("partial", "not every answer came in time", uses))
                 raw = self.raw(intel=found, asked=True)
                 self.assertIsNone(raw[context.DEFINITIONS])
-                self.assertEqual("## Uses of price" in raw["call sites"], not uses)
+                self.assertIn("## Uses of price", raw["call sites"])
 
     def test_one_name_of_an_import_that_spans_lines_is_no_use(self):
         cases = ((("from app import (", "    price,", ")"), 2, True), (("import {", "  a,", "  price as cost,", "} from './app'"), 3, True),
                  (("use crate::{", "    app::price,", "};"), 2, True), (("total(", "    price,", ")"), 2, False),
                  (("import app from './app'", "", "price"), 3, False), (("from app import (", "    a,", ")", "price"), 4, False),
-                 (("import app",), 1, True), (("important = price",), 1, False))
+                 (("import app",), 1, True), (("important = price",), 1, False), (("package = price(1)",), 1, False),
+                 (("use(price())",), 1, False), (("pub(crate) use app::price;",), 1, True), (("package app",), 1, True))
         for lines, line, expected in cases:
             with self.subTest(lines=lines):
                 self.assertEqual(code_intel.in_import(list(lines), line), expected)
@@ -302,9 +306,20 @@ class CodeIntelTests(unittest.TestCase):
         rest = "def kept(key):\n    return key\n"
         self.change("app.py", "def gone(key):\n    return 1\n\n\n" + rest, rest)
         found, _ = self.gather()
-        self.assertEqual((found.names, found.left()), ({}, ["gone"]))
+        self.assertEqual(found.names, {})
+        # Nor does one that no definition pattern knows: the neighbour starts on the line asked about.
+        rust = "pub async fn gone() {}\n\n"
+        self.change("app.py", rust + rest, rest)
+        self.server.states = ["ready"]
+        self.server.answer = lambda kind, question: (
+            {"status": "ok", "symbol": PRICE, "enclosing": {"symbol": PRICE, "range": spot("app.py", 1, end=2)}}
+            if kind == "enclosing" else {"status": "not_found"})
+        self.assertEqual(self.gather()[0].names, {})
         # A line taken out of a function does mark that function.
         self.change("app.py", rest.replace("    return", "    log(key)\n    return"), rest)
+        self.server.answer = lambda kind, question: (
+            {"status": "ok", "symbol": PRICE, "enclosing": {"symbol": PRICE, "range": spot("app.py", 1, end=2)}}
+            if kind == "enclosing" else self.answer(kind, question))
         self.server.states = ["ready"]
         self.assertEqual(list(self.gather()[0].names), [PRICE])
 
@@ -314,14 +329,15 @@ class CodeIntelTests(unittest.TestCase):
         self.assertEqual([seen for seen in self.server.seen if seen[1] == "/v1/definition"], [])
 
     def test_only_the_shown_uses_of_a_common_helper_are_read(self):
-        many = [spot(f"user{n}.py", 1) for n in range(100)]
+        # Each file imports the helper first and calls it after.
+        many = [spot(f"user{n:02}.py", line) for n in range(50) for line in (1, 3)]
         self.server.answer = lambda kind, question: (
             {"status": "ok", "symbol": PRICE, "results": many} if kind == "references" else self.answer(kind, question))
         with patch.object(code_intel, "blob", side_effect=lambda repo, head, path: (
-                "price(1)\n" if path.startswith("user") else context.blob(repo, head, path))) as read:
+                "from app import price\n\nprice(1)\n" if path.startswith("user") else context.blob(repo, head, path))) as read:
             found, _ = self.gather()
-        self.assertEqual(sum(call.args[2].startswith("user") for call in read.call_args_list), code_intel.MAX_SITES)
-        self.assertIn("at line 1 (it has more uses)", found.call_sites(5))
+        self.assertEqual(sum(call.args[2].startswith("user") for call in read.call_args_list), code_intel.MAX_FILES)
+        self.assertEqual(found.call_sites(5)[0].count("at line 3 (it has more uses)"), code_intel.MAX_SITES)
 
     def test_a_failed_name_search_is_not_shown_as_an_empty_one(self):
         found, _ = self.gather()
@@ -329,6 +345,16 @@ class CodeIntelTests(unittest.TestCase):
             self.assertIn("## Use of price", self.raw(intel=found, asked=True)["call sites"])
             found.sites = {}
             self.assertIsNone(self.raw(intel=found, asked=True)["call sites"])
+
+    def test_a_value_without_a_recorded_range_is_shown_to_its_end(self):
+        lines = ["LIMITS = {", "    'a': 1,", "}", "NEXT = 1", "TOTAL = (1 +", "         2)", "X = [", "", "  1"]
+        self.assertEqual([code_intel.statement_end(lines, line) for line in (1, 4, 5, 7)], [3, 4, 5, 7])
+
+    def test_prose_and_keywords_cost_no_question(self):
+        self.change("app.py", BEFORE, BEFORE + "# explain the lookup\nif not found:\n    return other\n")
+        found, _ = self.gather()
+        asked = sorted({(seen[2]["line"], seen[2]["column"]) for seen in self.server.seen if seen[1] == "/v1/definition"})
+        self.assertEqual(asked, [(7, 8), (8, 12)])
 
     def test_an_answer_is_checked_before_a_line_of_the_repository_is_read(self):
         self.assertEqual(code_intel.place(spot("a/b.py", 3, 2)), ("a/b.py", 3, 2, 3))
@@ -341,7 +367,7 @@ class CodeIntelTests(unittest.TestCase):
             {"status": "ok", "symbol": PRICE, "results": [spot("missing.py", 1), spot("caller.py", 9999)]}
             if kind == "references" else self.answer(kind, question))
         found, _ = self.gather()
-        self.assertEqual(found.call_sites(5), "")
+        self.assertEqual(found.call_sites(5)[0], "")
 
     def test_a_change_in_no_language_the_index_reads_does_not_wait(self):
         self.files = [file for file in local_change(self.root, self.base, self.commit("notes.txt", "x\n")).files

@@ -198,9 +198,9 @@ def git_lines(repo, *args, alternates=None):
 
 
 @guarded
-def call_sites(repo, head, files, radius=0, names=None):
+def call_sites(repo, head, files, radius=0, skip=()):
     """Where the changed functions and types are used elsewhere at the head."""
-    names = symbols(files) if names is None else names
+    names = symbols(files)
     if not names:
         return ""
     args = ["grep", "-n", "-z", "-I", "-w", "-F", "--no-color", "--no-column"]
@@ -215,6 +215,8 @@ def call_sites(repo, head, files, radius=0, names=None):
                 continue
             location, number, text = fields
             path = location[len(head) + 1:]
+            if skip and (path, int(number)) in skip:
+                continue
             definition = DEFINITION.match(text)
             for name in names:
                 if (len(sites[name]) < MAX_SITES and patterns[name].search(text)
@@ -345,8 +347,12 @@ def earlier_comments(notes):
 
 @guarded
 def indexed_call_sites(intel, repo, head, files, radius, name_radius):
-    """The uses the code-intel index knows, then a name search for the changed names it has none for."""
-    known, searched = intel.call_sites(radius), call_sites(repo, head, files, name_radius, names=intel.left())
+    """The uses the code-intel index knows, then the name search for places they do not show.
+
+    The search always runs: an index lists only the uses it could resolve, so it has nothing for a removed name, a
+    call on an untyped value or a file it does not hold."""
+    known, shown = intel.call_sites(radius)
+    searched = call_sites(repo, head, files, name_radius, skip=shown)
     if searched is None and not known:
         return None
     return "\n\n".join(part for part in (known, searched) if part)
