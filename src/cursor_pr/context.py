@@ -43,14 +43,14 @@ def guarded(gatherer):
     return gather
 
 
-def blob(repo, head, path):
+def blob(repo, head, path, limit=MAX_BLOB):
     """Read a small text blob, skipping non-blob entries such as submodule pointers."""
     entry = git_bytes(repo, "ls-tree", "-l", "-z", head, "--", path)
     if not entry:
         return None
     metadata, _, _ = entry.partition(b"\t")
     _, kind, object_id, size = metadata.split()
-    if kind != b"blob" or int(size) > MAX_BLOB:
+    if kind != b"blob" or int(size) > limit:
         return None
     try:
         return git_bytes(repo, "cat-file", "blob", object_id.decode("ascii")).decode()
@@ -198,8 +198,8 @@ def git_lines(repo, *args, alternates=None):
 
 
 @guarded
-def call_sites(repo, head, files, radius=0, skip=()):
-    """Where the changed functions and types are used elsewhere at the head."""
+def call_sites(repo, head, files, radius=0, shown=None):
+    """Where the changed functions and types are used elsewhere at the head. `shown` collects the lines of code given."""
     names = symbols(files)
     if not names:
         return ""
@@ -215,8 +215,6 @@ def call_sites(repo, head, files, radius=0, skip=()):
                 continue
             location, number, text = fields
             path = location[len(head) + 1:]
-            if skip and (path, int(number)) in skip:
-                continue
             definition = DEFINITION.match(text)
             for name in names:
                 if (len(sites[name]) < MAX_SITES and patterns[name].search(text)
@@ -238,6 +236,8 @@ def call_sites(repo, head, files, radius=0, skip=()):
             if cache[path] is None:
                 continue
             first, last = max(1, number - radius), min(len(cache[path]), number + radius)
+            if shown is not None:
+                shown.update((path, shown_line) for shown_line in range(first, last + 1))
             parts.append(f"## Use of {name} in {path} lines {first}-{last}\n"
                          + numbered(cache[path][first - 1:last], first))
     return "\n\n".join(parts)
@@ -347,15 +347,17 @@ def earlier_comments(notes):
 
 @guarded
 def indexed_call_sites(intel, repo, head, files, radius, name_radius):
-    """The uses the code-intel index knows, then the name search for places they do not show.
+    """The name search, then the uses the code-intel index knows and the search does not show in their code.
 
-    The search always runs: an index lists only the uses it could resolve, so it has nothing for a removed name, a
-    call on an untyped value or a file it does not hold."""
-    known, shown = intel.call_sites(radius)
-    searched = call_sites(repo, head, files, name_radius, skip=shown)
+    The search always runs and comes first, so that a small budget cuts nothing a review without the index has. An
+    index lists only the uses it could resolve: it has nothing for a removed name, a call on an untyped value or a
+    file it does not hold."""
+    shown = set()
+    searched = call_sites(repo, head, files, name_radius, shown=shown)
+    known = intel.call_sites(radius, shown)
     if searched is None and not known:
         return None
-    return "\n\n".join(part for part in (known, searched) if part)
+    return "\n\n".join(part for part in (searched, known) if part)
 
 
 @guarded

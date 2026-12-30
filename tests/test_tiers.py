@@ -216,7 +216,7 @@ class TierTests(unittest.TestCase):
             args.forge_project = project
             args.expected_change_url = change["url"]
             found = Mock()
-            found.call_sites.side_effect = lambda radius: (f"## Use of compute in src/caller.py at line 3\nradius {radius}", set())
+            found.call_sites.side_effect = lambda radius, shown: f"## Use of compute in src/caller.py at line 3\nradius {radius}"
             found.definitions.return_value = "## Defined in src/helper.py at line 1\n1: def helper():"
             row = {"state": "unavailable", "reason": reason} if reason else {"state": "used"}
             with patch.object(source, "run_forge", side_effect=[change, patchset, change]), \

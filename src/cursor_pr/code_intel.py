@@ -17,7 +17,7 @@ import time
 import httpx
 
 from . import code_intel_warm as warm
-from .context import DEFINITION, blob, file_lines, live, numbered
+from .context import DEFINITION, MAX_BLOB, blob, file_lines, live, numbered
 from .engine import rank
 from .source import hunks
 
@@ -37,15 +37,18 @@ MAX_BODY = 40
 MAX_PLACES = 4
 MAX_FILES = 24
 MAX_LINE = 2000
+MAX_FILE = 2_000_000  # Only a few lines of it are shown.
 WORKERS = 4
 SHOWN_RADIUS = 25  # What context.surrounding already shows around each hunk.
-UTF16 = (".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
-LANGUAGES = (*UTF16, ".go", ".java", ".rs")
+UTF16 = (".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".java")
+LANGUAGES = (*UTF16, ".go", ".rs")
 NAME = re.compile(r"[^\W\d]\w*")
 QUALIFIED = "_.:?"  # What joins a name to its receiver, beside letters and digits.
 IMPORT = re.compile(r"""\s*(?:import[\s{*"']|from\s+\S+\s+import\b|(?:pub(?:\([\w:\s]+\))?\s+)?use\s+[\w:{*]|package\s+[\w.]+;?\s*$|"""
                     r"""export\s+(?:\*|\{[^}]*\})\s+from\b|(?:const|let|var)\s.*\brequire\b)""")
-COMMENT = re.compile(r"\s*(?:#(?!\[)|//|/\*|\*(?:\s|/|$))")
+HASH_COMMENT, SLASH_COMMENT = re.compile(r"\s*#"), re.compile(r"\s*(?://|/\*|\*(?:\s|/|$))")
+TRAILING_COMMENT = re.compile(r"\s+(?:#|//)\s.*$")
+DOCSTRING = re.compile(r"\s*[rRuU]?(\"\"\"|\'\'\')")
 # Words of the languages themselves: asking where they are defined only takes a place from a name.
 KEYWORDS = frozenset("""and as assert async await bool break catch class const continue def defer del do elif else enum except
     export extends false False final finally float fn for from func function if impl implements import in
@@ -53,7 +56,7 @@ KEYWORDS = frozenset("""and as assert async await bool break catch class const c
     raise return self Self static str struct super switch this throw throws trait true True try typeof
     undefined var void where while with yield""".split())
 # A line that can stand between an import statement's first line and its last.
-IMPORTED = re.compile(r"[\s\w$:,{}*./'\"#-]*")
+IMPORTED = re.compile(r"[\s\w$:,{}*./'\"#\\-]*")
 ABOVE = re.compile(r"\s*(?:#|//|/\*|\*|@)")
 
 
@@ -161,9 +164,11 @@ def places(answer):
 
 
 def symbol_of(answer):
-    """The answer's symbol, unless it is local to a function or names a whole module."""
+    """The answer's symbol, unless it is local to a function, a parameter, or names a whole module."""
     symbol = answer.get("symbol") if answer and answer.get("status") == "ok" else None
-    return symbol if isinstance(symbol, str) and symbol and not symbol.startswith("local ") and symbol[-1] not in "/:" else None
+    if not isinstance(symbol, str) or not symbol or symbol.startswith("local ") or symbol[-1] in "/:)]":
+        return None
+    return symbol
 
 
 def extent_of(answer):
@@ -179,7 +184,7 @@ def name_of(symbol):
 
 
 def column(path, text, index):
-    """The index counts UTF-16 units for Python and TypeScript, and UTF-8 bytes for the others."""
+    """The index counts UTF-16 units for Python, TypeScript and Java, and UTF-8 bytes for Go and Rust."""
     before = text[:index]
     return 1 + (len(before.encode("utf-16-le", "surrogatepass")) // 2 if path.endswith(UTF16)
                 else len(before.encode("utf-8", "surrogatepass")))
@@ -198,9 +203,33 @@ def runs(rows):
         yield start, rows[start:]
 
 
+def bare(text):
+    """A line without the comment at its end."""
+    return TRAILING_COMMENT.sub("", text).rstrip()
+
+
+def docstrings(lines):
+    """The lines of a Python file that hold the text of a string standing on its own, such as a docstring."""
+    found, mark = set(), None
+    for number, text in enumerate(lines, 1):
+        if mark is None:
+            if not (match := DOCSTRING.match(text)):
+                continue
+            mark, text = match[1], text[match.end():]
+        found.add(number)
+        if mark in text:
+            mark = None
+    return found
+
+
 def statement_end(lines, line):
-    """The last line of a value that opens on this line and closes at the same indentation, else the line itself."""
-    if not lines[line - 1].rstrip().endswith(("(", "[", "{", "=", ",")):
+    """The last line of a value that opens on this line, in a string over several lines or in what closes at the
+    same indentation, else the line itself."""
+    for mark in ('"""', "'''", "`"):
+        if lines[line - 1].count(mark) % 2:
+            ends = (number for number in range(line + 1, min(len(lines), line + 400) + 1) if mark in lines[number - 1])
+            return next(ends, line)
+    if not bare(lines[line - 1]).endswith(("(", "[", "{", "=", ",")):
         return line
     depth = len(lines[line - 1]) - len(lines[line - 1].lstrip())
     for number in range(line + 1, min(len(lines), line + 400) + 1):
@@ -208,6 +237,12 @@ def statement_end(lines, line):
         if text and len(lines[number - 1]) - len(lines[number - 1].lstrip()) <= depth:
             return number if text[0] in ")]}" else number - 1
     return line
+
+
+def same_block(above, removed):
+    """Whether an indented line that went stood in the block of the line above it."""
+    indent = [len(text) - len(text.lstrip()) for text in (above, removed)]
+    return bool(above.strip() and removed.strip()) and 0 < indent[0] <= indent[1]
 
 
 def in_import(lines, line):
@@ -219,7 +254,7 @@ def in_import(lines, line):
         if not IMPORTED.fullmatch(text) or above.lstrip().startswith((")", "}")):
             return False
         if IMPORT.match(above):
-            return above.rstrip().endswith(("(", "{", ","))
+            return bare(above).endswith(("(", "{", ",", "\\"))
         text = above
     return False
 
@@ -265,7 +300,7 @@ class Evidence:
 
     def lines(self, path):
         if path not in self.texts:
-            text = blob(self.repo, self.head, path)
+            text = blob(self.repo, self.head, path, MAX_FILE)
             self.texts[path] = file_lines(text) if text is not None else []
         return self.texts[path]
 
@@ -276,11 +311,14 @@ class Evidence:
         around, used = [], []
         for file in self.files:
             lines, near, names = self.lines(file.path), set(), {}
+            prose = docstrings(lines) if file.path.endswith((".py", ".pyi")) else ()
+            # The prompt shows nothing but the patch of a file that is too large for the other context.
+            radius = SHOWN_RADIUS if blob(self.repo, self.head, file.path) is not None else 0
             for hunk in hunks(file):
                 rows = list(hunk)
                 for row in rows:
                     if row.target_line_no is not None:
-                        near.update(range(row.target_line_no - SHOWN_RADIUS, row.target_line_no + SHOWN_RADIUS + 1))
+                        near.update(range(row.target_line_no - radius, row.target_line_no + radius + 1))
                 for start, run in runs(rows):
                     added = [row for row in run if row.is_added and row.target_line_no <= len(lines)]
                     if added:
@@ -289,10 +327,14 @@ class Evidence:
                         edits = []  # A whole definition went: the line that follows belongs to its neighbour.
                     else:
                         edits = [row.target_line_no for row in rows[start + len(run):][:1] if row.target_line_no]
+                        # In Python the last statement of a function has only the line above it left in there.
+                        if start and file.path.endswith((".py", ".pyi")) and same_block(rows[start - 1].value, run[0].value):
+                            edits.append(rows[start - 1].target_line_no)
                     kind = "enclosing" if added else "removed"
                     around.extend((kind, file, None, ((line, None),)) for line in edits if line <= len(lines))
                     for row in added:
-                        self.uses(file.path, row.target_line_no, lines[row.target_line_no - 1], names)
+                        if row.target_line_no not in prose:
+                            self.uses(file.path, row.target_line_no, lines[row.target_line_no - 1], names)
             self.near[file.path] = near
             used.append([("definition", file, name, tuple(spots)) for (_, name), spots in names.items()])
         around = around[:MAX_QUESTIONS // 4]
@@ -303,10 +345,12 @@ class Evidence:
     def uses(self, path, line, text, names):
         """Note where a line uses each name. One name behind one receiver is one question for the file, with a few
         places to ask it at: the first may be in a comment or a string, where the index has nothing."""
-        if len(text) > MAX_LINE or COMMENT.match(text):
+        comment = HASH_COMMENT if path.endswith((".py", ".pyi")) else SLASH_COMMENT
+        if len(text) > MAX_LINE or comment.match(text):
             return  # Generated or minified, or prose.
         for match in NAME.finditer(text):
-            if match[0] in KEYWORDS:
+            # Behind a receiver a keyword is a name, such as Rust's `Config::new`.
+            if match[0] in KEYWORDS and not text[:match.start()].endswith((".", "::")):
                 continue
             start = match.start()
             while start and (text[start - 1].isalnum() or text[start - 1] in QUALIFIED):
@@ -320,10 +364,11 @@ class Evidence:
         kind, file, _, spots = question
         answer, line = None, None
         for line, at in spots:
-            answer = self.ask("enclosing" if kind == "removed" else kind, self.halfway, path=file.path, line=line, **({"column": at} if at else {}))
-            # rust-analyzer gives a place it knows nothing about the module that holds it.
-            unknown = answer and (answer.get("status") == "not_found" or str(answer.get("symbol"))[-1:] in ("/", ":"))
-            if not unknown:
+            answer = self.ask("enclosing" if kind == "removed" else kind, self.halfway, path=file.path, line=line,
+                              **({"column": at} if at else {}))
+            # The same name can be a local variable first. rust-analyzer gives a place it knows nothing about the
+            # module that holds it.
+            if answer is None or answer.get("status") not in ("ok", "not_found") or symbol_of(answer):
                 break
         return answer, line
 
@@ -386,20 +431,20 @@ class Evidence:
             first -= 1
         return path, first, min(whole, max(line, first) + MAX_BODY - 1), whole
 
-    def call_sites(self, radius):
-        """(text, the (path, line) places it shows): the uses of each changed symbol outside the shown code."""
-        parts, shown = [], set()
+    def call_sites(self, radius, shown=()):
+        """The uses of each changed symbol outside the code the prompt shows, `shown` being more (path, line) of it."""
+        parts, seen = [], {*shown}
         for symbol, rows in self.sites.items():
             for path, line in rows:
-                if (path, line) in shown:
+                if (path, line) in seen:
                     continue
                 lines = self.lines(path)
                 first, last = max(1, line - radius), min(len(lines), line + radius)
-                shown.update((path, number) for number in range(first, last + 1))
+                seen.update((path, number) for number in range(first, last + 1))
                 more = " (it has more uses)" if symbol in self.more else ""
                 parts.append(f"## Use of {self.names[symbol]} in {path} at line {line}{more}\n"
                              + numbered(lines[first - 1:last], first))
-        return "\n\n".join(parts), shown
+        return "\n\n".join(parts)
 
     def definitions(self):
         """The unchanged definitions that the added lines use, which nothing else in the prompt shows."""

@@ -33,7 +33,7 @@ are named as `repos.json` lists them; a caller never passes a path. `sha` is a f
 | `POST /v1/enclosing {"repo","sha","path","line"[,"column"]}` | `get` | The innermost function, method or class around the position. |
 
 Lines and columns are one-based. Columns are in the index's position encoding (UTF-16 code
-units for scip-typescript and scip-python, UTF-8 bytes for the others); for ASCII lines they agree.
+units for scip-typescript, scip-python and scip-java, UTF-8 bytes for the others); for ASCII lines they agree.
 
 Each query has a deadline (`CODE_INTEL_QUERY_TIMEOUT_MS`, 2 s) that includes loading the head's
 indexes, and a result cap (`CODE_INTEL_MAX_RESULTS`, 100; a request may ask for fewer, and
