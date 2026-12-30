@@ -13,7 +13,8 @@ import (
 
 // Location is one-based: line and column of the first character, end line and end column of
 // the character after the last one. Columns are in the index's own position encoding (UTF-8
-// bytes for scip-go and rust-analyzer, UTF-16 code units for scip-typescript and scip-python);
+// bytes for scip-go and rust-analyzer, UTF-16 code units for scip-typescript, scip-python and
+// scip-java);
 // for ASCII lines they agree.
 type Location struct {
 	Path      string `json:"path"`

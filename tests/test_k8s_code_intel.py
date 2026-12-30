@@ -300,6 +300,12 @@ class CodeIntelManifestTests(unittest.TestCase):
         sync = {e["name"]: e["value"] for e in spec["containers"][1]["env"]}
         self.assertEqual(sync["REVIEW_CODE_INTEL_TOKEN"], "/var/run/code-intel/token")
         self.assertTrue(sync["REVIEW_CODE_INTEL_URL"].startswith("http://code-intel:"))
+        reviewer = {e["name"]: e["value"] for e in spec["containers"][0]["env"]}
+        # The same service and token, and off until an operator changes the switch.
+        self.assertEqual(reviewer, {**sync, "REVIEW_CODE_INTEL_CONTEXT": "0"})
+        removed = next(documents({"reviewer-client-remove.yaml"}))["spec"]["template"]["spec"]["containers"]
+        self.assertEqual({c["name"]: {e["name"] for e in c["env"]} for c in removed},
+                         {"sync": set(sync), "reviewer": set(reviewer)})
         token = spec["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]
         self.assertEqual(token["audience"], AUDIENCE)
         self.assertLessEqual(token["expirationSeconds"], 3600)

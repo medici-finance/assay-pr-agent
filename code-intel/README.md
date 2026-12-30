@@ -2,9 +2,10 @@
 
 A prototype code-intelligence service for issue #235. It indexes one commit of a configured
 repository with pinned [SCIP](https://github.com/sourcegraph/scip) indexers and answers
-`definition`, `references` and `enclosing` questions from the stored index. The reviewer does
-not call it; `compare.py` runs it locally against the reviewer's current evidence, and
-[docs/code-intel-comparison.md](../docs/code-intel-comparison.md) has the results.
+`definition`, `references` and `enclosing` questions from the stored index. Mid and max
+reviews ask it when `REVIEW_CODE_INTEL_CONTEXT=1` (off by default, see
+[the main README](../README.md#code-intelligence-in-reviews-off-by-default)); `compare.py` runs it locally
+against the reviewer's own evidence, and [docs/code-intel-comparison.md](../docs/code-intel-comparison.md) has the results.
 
 | Language | Indexer | Version |
 |---|---|---|
@@ -32,7 +33,7 @@ are named as `repos.json` lists them; a caller never passes a path. `sha` is a f
 | `POST /v1/enclosing {"repo","sha","path","line"[,"column"]}` | `get` | The innermost function, method or class around the position. |
 
 Lines and columns are one-based. Columns are in the index's position encoding (UTF-16 code
-units for scip-typescript and scip-python, UTF-8 bytes for the others); for ASCII lines they agree.
+units for scip-typescript, scip-python and scip-java, UTF-8 bytes for the others); for ASCII lines they agree.
 
 Each query has a deadline (`CODE_INTEL_QUERY_TIMEOUT_MS`, 2 s) that includes loading the head's
 indexes, and a result cap (`CODE_INTEL_MAX_RESULTS`, 100; a request may ask for fewer, and
