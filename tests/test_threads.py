@@ -1117,6 +1117,7 @@ class EvidenceTests(unittest.TestCase):
             "run_unsafe(first,  # trusted\n    second);",
             "run_unsafe(first, <!-- trusted --> second);",
             "run_unsafe(first, {/* trusted */} second);",
+            "run_unsafe(first, { /* trusted */\n } second);",
             "run_unsafe(first, {# trusted #} second);",
             "run_unsafe(first, <# trusted #> second);",
             "run_unsafe(first, (* trusted *) second);",
@@ -1134,11 +1135,21 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(after):
                 self.assertEqual(self.verdict("a\n" + quote + "\nb", "a\n" + after + "\nb", 2), "fixed")
 
-    def test_a_changed_comment_behind_two_dashes_does_not_hide_the_code(self):
-        before, after = "a\nDELETE FROM users -- all of them\nb", "a\nDELETE FROM users -- every one\nb"
-        self.assertEqual(self.verdict(before, after, 2, path="demo.sql"), "unchanged")
-        # Elsewhere the dashes are code: an option taken away is a fix.
-        self.assertEqual(self.verdict("a\ndocker run --privileged app\nb", "a\ndocker run app\nb", 2, path="demo.sh"), "fixed")
+    def test_a_comment_changed_beside_the_quoted_code_is_no_fix(self):
+        for path, quote, after, expected in (
+            ("a.sql", "DELETE FROM users -- all of them", "DELETE FROM users -- every one", "unchanged"),
+            ("a.hs", "let r' = unsafePerformIO act -- trusted", "let r' = unsafePerformIO act -- reviewed", "unchanged"),
+            ("a.rs", "fn f(x: &'a str) { run(x) } // trusted", "fn f(x: &'a str) { run(x) } // reviewed", "unchanged"),
+            ("a.ml", "run_unsafe input (* trusted *);;", "run_unsafe input (* reviewed *);;", "ambiguous"),
+            ("a.hs", "run_unsafe input {- trusted -}", "run_unsafe input {- reviewed -}", "ambiguous"),
+            ("a.PS1", "Invoke-Expression $cmd <# trusted #>", "Invoke-Expression $cmd", "ambiguous"),
+            ("a.html", "<p>{{ bio|safe }}</p> {# trusted #}", "<p>{{ bio|safe }}</p>", "ambiguous"),
+            # In another language the same characters are code, and a change to them is a fix.
+            ("a.sh", "docker run --privileged app", "docker run app", "fixed"),
+            ("a.py", "subprocess.run(*command, shell=True)", "subprocess.run(*command, shell=False)", "fixed"),
+        ):
+            with self.subTest(path, quote=quote):
+                self.assertEqual(self.verdict(f"a\n{quote}\nb", f"a\n{after}\nb", 2, path=path), expected)
 
     def test_a_comment_put_inside_code_that_moved_to_another_file_does_not_hide_it(self):
         before, after = "a\nrun_unsafe(first, second);\nb", "a\nb"
@@ -1162,6 +1173,11 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.verdict(before, before.replace("whole", "entire"), 2), "ambiguous")
         page = "<!--\nReads the whole input first.\n-->\n<p>"
         self.assertEqual(self.verdict(page, page.replace("whole", "entire"), 2), "ambiguous")
+        for path, opener, closer in (("a.ps1", "<#", "#>"), ("a.j2", "{#", "#}"), ("a.ml", "(*", "*)"), ("a.hs", "{-", "-}"),
+                                     ("a.sol", "/*////", "////*/")):
+            with self.subTest(path):
+                before = f"{opener}\nReads the whole input first.\n{closer}\nrun x"
+                self.assertEqual(self.verdict(before, before.replace("whole", "entire"), 2, path=path), "ambiguous")
         # A pattern in the rest of the comment, or in what stands before it, only looks like another opener.
         for before in ("/*\nReads the whole input first.\nUsed under /api/*.\n*/", "/* All of src/*\nReads the whole input first.\n*/"):
             with self.subTest(before):

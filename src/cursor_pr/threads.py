@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import re
+from pathlib import PurePosixPath
 from typing import Protocol
 from urllib.parse import quote
 
@@ -46,15 +47,20 @@ COMPLETE_STATES = ("reviewed",)
 KEPT = ("raised-again", "moved", "out-of-scope", "unchanged", "ambiguous")
 # A quoted line with at least this many characters besides spaces is a line of code.
 CODE_LINE = 8
-# What starts and ends a comment, in the languages a change is likely to be in: one that spans lines
-# in a quote, then the others, in JSX, Jinja, PowerShell, OCaml and Haskell, and those to a line's end.
+# What starts and ends a comment that can span lines, in any language, and in those a file's name tells.
 BLOCKS = (("/*", "*/"), ("<!--", "-->"))
-COMMENTS = (*BLOCKS, ("{/*", "*/}"), ("{#", "#}"), ("<#", "#>"), ("(*", "*)"), ("{-", "-}"),
-            ("//", "\n"), ("#", "\n"), ("--", "\n"))
-OPENS = {opener[0] for opener, _ in COMMENTS}
+OCAML, HASKELL, JINJA, POWERSHELL = ("(*", "*)"), ("{-", "-}"), ("{#", "#}"), ("<#", "#>")
+OWN_BLOCKS = {".ml": OCAML, ".mli": OCAML, ".fs": OCAML, ".fsi": OCAML, ".pas": OCAML, ".hs": HASKELL, ".elm": HASKELL,
+              ".html": JINJA, ".htm": JINJA, ".jinja": JINJA, ".jinja2": JINJA, ".j2": JINJA, ".twig": JINJA, ".tpl": JINJA,
+              ".ps1": POWERSHELL, ".psm1": POWERSHELL}
 # Where `--` starts a comment. Elsewhere it is an option or an operator, and part of the code.
-DASHED = (".sql", ".lua", ".hs", ".elm")
-
+DASHED = {".sql", ".lua", ".hs", ".elm"}
+# Any comment, by what starts it and what is read again behind it: a line's end is still to be read.
+COMMENTS = [(re.compile(start), re.compile(end)) for start, end in (
+    *((re.escape(opener), re.escape(closer)) for opener, closer in (*BLOCKS, OCAML, HASKELL, JINJA, POWERSHELL)),
+    (r"\{\s*/\*", r"\*/\s*\}"),  # A comment in JSX, in braces of its own.
+    ("//|#|--", r"(?=\n)"))]
+OPENS = "/<({#-"
 
 class Stale(ReviewError):
     """The change moved on, so this head's evidence no longer describes it."""
@@ -116,23 +122,37 @@ def flat(lines):
     return "".join(words(lines[n].removesuffix("\n") for n in sorted(lines))).replace(" ", "")
 
 
+def blocks(path):
+    """What starts and ends a comment that can span lines in the file."""
+    own = OWN_BLOCKS.get(PurePosixPath(path).suffix.lower())
+    return (*BLOCKS, own) if own else BLOCKS
+
+
 def code_of(line, path=""):
-    """The code of one line: what stands before a comment that starts outside a string."""
-    marks = ("#", "//", "--") if path.lower().endswith(DASHED) else ("#", "//")
-    quote, at = "", 0
-    while at < len(line):
-        char = line[at]
-        if quote:
-            if char == "\\":
-                at += 1  # An escaped character, of an escaped quote especially, is not the string's end.
-            elif char == quote:
-                quote = ""
-        elif char in "\"'`":
-            quote = char
-        elif line.startswith(marks, at):
-            return line[:at]
-        at += 1
-    return line
+    """The code of one line: what stands before a comment that starts outside a string.
+
+    A quote mark that is not closed on the line starts no string: a prime of a name in Haskell, a
+    lifetime in Rust. Read so, the code is cut short at worst, and is then still found in the file.
+    """
+    marks = ("#", "//", "--") if PurePosixPath(path).suffix.lower() in DASHED else ("#", "//")
+    quotes = "\"'`"
+    while True:
+        quote, at = "", 0
+        while at < len(line):
+            char = line[at]
+            if quote:
+                if char == "\\":
+                    at += 1  # An escaped character, of an escaped quote especially, is not the string's end.
+                elif char == quote:
+                    quote = ""
+            elif char in quotes:
+                quote = char
+            elif line.startswith(marks, at):
+                return line[:at]
+            at += 1
+        if not quote:
+            return line
+        quotes = quotes.replace(quote, "")
 
 
 def among_comments(lines, code, short=()):
@@ -161,13 +181,12 @@ def among_comments(lines, code, short=()):
         state |= after.pop(at, 0)
         if state and char in OPENS:
             for opener, closer in COMMENTS:
-                if text.startswith(opener, at):
-                    begin = at + len(opener)
-                    if closing.get(closer, 0) < begin:  # Each closer is looked for once, going forward.
-                        closing[closer] = place if (place := text.find(closer, begin)) >= 0 else len(text)
-                    # A comment that ends with its line leaves the line's end to be read.
-                    behind = closing[closer] + (0 if closer == "\n" else len(closer))
-                    after[behind] = after.get(behind, 0) | state
+                if begin := opener.match(text, at):
+                    if closer not in closing or closing[closer] and closing[closer].start() < begin.end():
+                        closing[closer] = closer.search(text, begin.end())  # Once for each, going forward.
+                    if closing[closer]:
+                        behind = closing[closer].end()
+                        after[behind] = after.get(behind, 0) | state
         if char == "\n":
             state |= (state << 1 | starts) & places.get(char, 0)
         elif not char.isspace():
@@ -176,13 +195,14 @@ def among_comments(lines, code, short=()):
     return next((kind for kind, last in ends.items() if found & last), None)
 
 
-def inside_comment(rows, start):
+def inside_comment(rows, start, path):
     """Whether line `start` of a file is within a comment that began on a line before it: one is opened
     there and none closed since, and one is closed from the line on. What only looks like an opener, a
     glob such as `src/*`, can pass for one. A comment nested in another is not followed."""
-    before = "\n".join(rows[n] for n in range(1, start))
+    # The slash of `/*/` closes nothing.
+    before = "\n".join(rows[n] for n in range(1, start)).replace("/*/", "/* ")
     behind = "\n".join(rows[n] for n in range(start, len(rows) + 1))
-    return any(opener in before[before.rfind(closer) + 1:] and closer in behind for opener, closer in BLOCKS)
+    return any(opener in before[before.rfind(closer) + 1:] and closer in behind for opener, closer in blocks(path))
 
 
 def prepare(shown):
@@ -208,7 +228,9 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     if not any(line.strip() for line in wanted):
         return "ambiguous"  # Blank lines prove nothing either way.
     coded = [code_of(line, path) for line in wanted]
-    if any(mark in part for part in coded for marks in BLOCKS for mark in marks):
+    own = blocks(path)[len(BLOCKS):]
+    if (any(mark in part for part in coded for marks in BLOCKS for mark in marks)
+            or any(mark in line for line in wanted for marks in own for mark in marks)):
         # A block comment is on a quoted line, and one line does not tell where it ends: the code
         # of the line after it may be in the comment. Nothing tells an edit to the comment from a
         # fix.
@@ -237,18 +259,16 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
         # a comment beside the code, does not make the code it quoted gone.
         return "unchanged"
     short = {"".join(part.split()) for part in coded if 0 < len("".join(part.split())) < CODE_LINE}
-    if any("".join(code_of(row, path).split()) in short for row in lines.values()):
-        # A line of the quote too short to be looked for is a line of the file. It may be the quoted one,
-        # left as it was beside a change to the rest of the quote, so nothing says the quote is gone.
-        return "ambiguous"
     if (written := among_comments(lines, code, short)):
-        # The same, with a comment put inside the line since: the code is all still there around it.
+        # Still in the file, with a comment put inside it since. Or a line of the quote too short to be
+        # looked for is a line of the file. It may be the quoted one, left as it was beside a change to
+        # the rest of the quote, so nothing says the quote is gone.
         return written
     old = read(path, seen_at)
     rows = file_lines(old) if old else {}
     if flat({n: rows.get(n, "") for n in range(start, end + 1)}) != "".join(words(wanted)).replace(" ", ""):
         return "ambiguous"  # The quote cannot be placed in the file it was taken from.
-    if inside_comment(rows, start):
+    if inside_comment(rows, start, path):
         # The quote is from the middle of a long comment, whose lines carry no mark of it. Only words changed.
         return "ambiguous"
     return "fixed"
