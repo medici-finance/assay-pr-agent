@@ -346,18 +346,14 @@ def earlier_comments(notes):
 
 
 @guarded
-def indexed_call_sites(intel, repo, head, files, radius, name_radius):
-    """The name search, then the uses the code-intel index knows and the search does not show in their code.
+def with_index(searched, intel, radius, shown):
+    """The name search's text, then the uses the code-intel index knows and the search does not show in their code.
 
-    The search always runs and comes first, so that a small budget cuts nothing a review without the index has. An
-    index lists only the uses it could resolve: it has nothing for a removed name, a call on an untyped value or a
-    file it does not hold."""
-    shown = set()
-    searched = call_sites(repo, head, files, name_radius, shown=shown)
+    The search comes first and in full, so that a small budget cuts nothing a review without the index has. An index
+    lists only the uses it could resolve: it has nothing for a removed name, a call on an untyped value or a file it
+    does not hold."""
     known = intel.call_sites(radius, shown)
-    if searched is None and not known:
-        return None
-    return "\n\n".join(part for part in (searched, known) if part)
+    return "\n\n".join(part for part in (searched, known) if part) if known else searched
 
 
 @guarded
@@ -382,16 +378,17 @@ def gather(tier, root, checkout, change, files, drifted, notes, *, default_targe
            "overlap with the base": overlap(root, drifted, default_target),
            "surrounding code": surrounding(checkout, change.head, files),
            "call sites": call_sites(checkout, change.head, files)}
-    if intel and (uses := indexed_call_sites(intel, checkout, change.head, files, 5, 0)) is not None:
+    if intel and (uses := with_index(raw["call sites"], intel, 5, ())) is not None:
         raw["call sites"] = uses
     if asked:
         raw[DEFINITIONS] = definitions_used(intel) if intel else None
     if tier == "max":
+        shown = set()
         raw.update({"earlier comments": earlier_comments(notes) if notes is not None else None,
                     "whole changed files": whole_files(checkout, change.head, files),
-                    "call sites in context": call_sites(checkout, change.head, files, radius=15),
+                    "call sites in context": call_sites(checkout, change.head, files, radius=15, shown=shown),
                     "existing tests": existing_tests(checkout, change.head, files)})
-        if intel and (uses := indexed_call_sites(intel, checkout, change.head, files, 15, 15)) is not None:
+        if intel and (uses := with_index(raw["call sites in context"], intel, 15, shown)) is not None:
             raw["call sites in context"] = uses
     return raw
 

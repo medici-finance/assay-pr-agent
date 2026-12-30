@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -303,6 +304,7 @@ class CodeIntelTests(unittest.TestCase):
                  (("import app from './app'", "", "price"), 3, False), (("from app import (", "    a,", ")", "price"), 4, False),
                  (("import app",), 1, True), (("important = price",), 1, False), (("package = price(1)",), 1, False),
                  (("use(price())",), 1, False), (("pub(crate) use app::price;",), 1, True), (("package app",), 1, True),
+                 (("const app = require('./app')",), 1, True), (("const user = auth.require(price)",), 1, False),
                  (("from app import (  # noqa: F401", "    price,", ")"), 2, True),
                  (("from app import first, \\", "    second, \\", "    price"), 3, True))
         for lines, line, expected in cases:
@@ -357,6 +359,63 @@ class CodeIntelTests(unittest.TestCase):
         self.assertIn("## Defined in library.py", found.definitions())
         # Its surrounding code is not in the prompt, so a use just below the edit is shown here.
         self.assertIn("## Use of price in app.py at line 10", found.call_sites(5))
+
+    def test_text_in_strings_over_several_lines_is_told_from_code(self):
+        lines = ['"""One."""', 'QUERY = """select', "x from y", '"""', "find(key)", 'def f():', '    """Two', "", '    lines."""',
+                 "    return 1", "x = '''a'''", "y"]
+        self.assertEqual(code_intel.docstrings(lines), {1, 3, 4, 7, 8, 9})
+
+    def test_a_long_run_of_blanks_or_data_is_cheap_and_cut(self):
+        began = time.monotonic()
+        self.assertEqual(code_intel.statement_end(["X = 1" + " " * 300_000 + "y"], 1), 1)
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertEqual(code_intel.excerpt(["a", "b" * 501], 2, 2), f"2: {'b' * 500} [cut]")
+
+    def test_symbols_that_existed_before_are_asked_about_first(self):
+        new = "".join(f"def fresh{n}(key):\n    return key\n" for n in range(15))
+        self.change("app.py", "x = 1\n\n\ndef price(key):\n    return 1\n",
+                    new + "x = 1\n\n\ndef price(key, *more):\n    return 1\n")
+        lines = (new + "x\n\n\ndef price(key, *more):\n").splitlines()
+
+        def answer(kind, question):
+            if kind == "enclosing" and lines[question["line"] - 1].startswith("def "):
+                name = lines[question["line"] - 1][4:].split("(")[0]
+                return {"status": "ok", "symbol": f"scip-python python app 1 app/{name}().",
+                        "enclosing": {"range": spot("app.py", question["line"], end=question["line"] + 1)}}
+            return {"status": "ok", "symbol": question["symbol"]} if kind == "references" else {"status": "not_found"}
+
+        self.server.answer = answer
+        found, _ = self.gather()
+        self.assertEqual(len(found.names), 16)
+        self.assertEqual((list(found.sites)[0], len(found.sites)), (PRICE, code_intel.MAX_SYMBOLS))
+
+    def test_a_changed_constant_used_above_its_definition_is_changed(self):
+        rate = "scip-go gomod app 1 app/rate."
+        self.change("app.go", "var a = 1\n\n\n\n\n\n\n\n\nconst rate = 3\n", "var a = rate\n\n\n\n\n\n\n\n\nconst rate = 4\n")
+        self.server.answer = lambda kind, question: (
+            {"status": "ok", "symbol": rate, "results": [spot("app.go", 10, 7)]}
+            if (kind, question.get("column")) == ("definition", 9) else {"status": "not_found"})
+        found, _ = self.gather()
+        self.assertEqual((found.names, found.relied, found.new), ({rate: "rate"}, {}, set()))
+
+    def test_an_edit_inside_a_local_function_belongs_to_the_one_around_it(self):
+        self.change("app.ts", "function price() {\n  const f = () => {\n    return 1\n  }\n}\n",
+                    "function price() {\n  const f = () => {\n    return 2\n  }\n}\n")
+        for end, names in ((5, [PRICE]), (2, [])):
+            with self.subTest(end=end):
+                self.server.states = ["ready"]
+                self.server.answer = lambda kind, question: (
+                    {"status": "ok", "symbol": "local 1", "enclosing": {"range": spot("app.ts", 2, end=4)}}
+                    if kind == "enclosing" and question["line"] > 1 else
+                    {"status": "ok", "symbol": PRICE, "enclosing": {"range": spot("app.ts", 1, end=end)}}
+                    if kind == "enclosing" else {"status": "not_found"})
+                self.assertEqual(list(self.gather()[0].names), names)
+
+    def test_the_name_search_runs_once_for_each_block(self):
+        found, _ = self.gather()
+        with patch.object(context, "call_sites", wraps=context.call_sites) as search:
+            self.raw("max", intel=found, asked=True)
+        self.assertEqual(search.call_count, 2)
 
     def test_a_failed_name_search_is_not_shown_as_an_empty_one(self):
         found, _ = self.gather()

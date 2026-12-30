@@ -691,7 +691,7 @@ Every provider reads its prompt on standard input. The JSON includes `tier`, `de
 
 A mid or max review finds where a changed function is used by searching the head for its name, and does not see the unchanged functions a change calls unless they sit within 25 lines of it. With the [code-intel service](#code-intel-service-spike) deployed, set `REVIEW_CODE_INTEL_CONTEXT=1` on the reviewer, beside `REVIEW_CODE_INTEL_URL` and `REVIEW_CODE_INTEL_TOKEN`, and those reviews ask its index as well:
 
-- **Call sites** are the uses of the changed function, type or field itself, each with the lines around it. Imports and uses the prompt already shows are left out. The name search still runs, and adds the places these do not show: an index lists only the uses it could resolve, so it misses a caller of a removed function or a call on an untyped value.
+- **Call sites** are the uses of the changed function, type or field itself, each with the lines around it. They follow the results of the name search, which still runs in full: an index lists only the uses it could resolve, so it misses a caller of a removed function or a call on an untyped value. Imports and uses whose code the prompt already shows are left out.
 - **Definitions used** are the unchanged functions, types and constants that the added lines use, with the comment above them: at most 15, and 40 lines of each.
 
 It covers Python, TypeScript and JavaScript, Go, Java and Rust, and only repositories listed in the service's `repos.json`. The service answers with positions; the reviewer reads the lines from the reviewed head itself and sends them as untrusted data, within the same token budget. Findings must still cite patch lines.
