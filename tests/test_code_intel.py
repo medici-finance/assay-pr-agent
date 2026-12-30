@@ -1,0 +1,263 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+
+from cursor_pr import code_intel, code_intel_warm as warm, context
+from cursor_pr.config import Project
+from cursor_pr.source import local_change
+
+FILLER = "".join(f"# line {n}\n" for n in range(40))
+LIBRARY = f"""{FILLER}
+# Returns None when the key is missing.
+def find(key):
+    return TABLE.get(key)
+{FILLER}
+TABLE = {{}}
+"""
+BEFORE = "from library import find\n\n\ndef price(key):\n    return 1\n"
+AFTER = "from library import find\n\n\ndef price(key):\n    label = 'é'; return find(key).price\n"
+CALLER = f"from app import price\n{FILLER}\ndef total(keys):\n    return sum(price(key) for key in keys)\n"
+PRICE, FIND = "scip-python python app 1 app/price().", "scip-python python app 1 library/find()."
+
+
+def spot(path, line, column=1, end=None, **more):
+    return dict(path=path, line=line, column=column, end_line=end or line, end_column=column + 4, **more)
+
+
+class Fake(BaseHTTPRequestHandler):
+    """The service's API over a hand-written index of the fixture."""
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, answer, code=200):
+        body = json.dumps(answer).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.seen.append(("GET", self.path, None, self.headers["Authorization"]))
+        self.reply({"state": self.server.states.pop(0)})
+
+    def do_POST(self):
+        question = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append(("POST", self.path, question, self.headers["Authorization"]))
+        if self.path == "/v1/index":
+            return self.reply({"state": self.server.states.pop(0)}, self.server.code)
+        self.reply(self.server.answer(self.path.rsplit("/", 1)[1], question))
+
+
+class CodeIntelTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name, "repo")
+        self.root.mkdir()
+        self.token = Path(tmp.name, "token")
+        self.token.write_text("secret-token\n")
+        self.git("init", "-q")
+        self.write("library.py", LIBRARY)
+        self.write("caller.py", CALLER)
+        self.write("notes.txt", "price list\n")
+        self.base = self.commit("app.py", BEFORE)
+        self.head = self.commit("app.py", AFTER)
+        self.files = local_change(self.root, self.base, self.head).files
+        self.defined = LIBRARY.split("\n").index("def find(key):") + 1
+        self.called = CALLER.count("\n")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        self.server.seen, self.server.states, self.server.code = [], ["ready"], 202
+        self.server.answer = self.answer
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.env = {code_intel.SWITCH: "1", warm.URL: f"http://127.0.0.1:{self.server.server_port}",
+                    warm.TOKEN: str(self.token)}
+        for name, value in (("POLL_SECONDS", 0.01), ("ASK_SECONDS", 5)):
+            seam = patch.object(code_intel, name, value)
+            seam.start()
+            self.addCleanup(seam.stop)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, path, text):
+        (self.root / path).write_text(text)
+        self.git("add", path)
+
+    def commit(self, path, text):
+        self.write(path, text)
+        self.git("commit", "-qm", path)
+        return self.git("rev-parse", "HEAD")
+
+    def answer(self, kind, question):
+        if kind == "enclosing":
+            if question["path"] == "library.py":
+                return {"status": "ok", "symbol": FIND,
+                        "enclosing": {"symbol": FIND, "range": spot("library.py", self.defined, end=self.defined + 1)}}
+            return {"status": "ok", "symbol": PRICE, "enclosing": {"symbol": PRICE, "range": spot("app.py", 4, end=5)}}
+        if kind == "references":
+            return {"status": "ok", "symbol": question["symbol"],
+                    "results": [spot("caller.py", 1, 17), spot("caller.py", self.called, 16)]}
+        if question["path"] == "app.py" and question["line"] == 5 and question["column"] == 25:
+            return {"status": "ok", "symbol": FIND, "results": [spot("library.py", self.defined, 5)]}
+        return {"status": "not_found"}
+
+    def project(self):
+        return Project("github", "https://github.com/acme/repo", "acme/repo", self.root, frozenset({7}), managed=True)
+
+    def gather(self):
+        with patch.dict(os.environ, self.env):
+            service = code_intel.start(self.project(), self.head)
+        return code_intel.gather(service, self.root, self.head, self.files)
+
+    def raw(self, tier="mid", **options):
+        change = local_change(self.root, self.base, self.head)
+        return context.gather(tier, self.root, self.root, change, self.files, {}, None, **options)
+
+    def test_off_unless_the_switch_and_both_settings_are_given(self):
+        for missing in self.env:
+            with self.subTest(missing=missing), \
+                    patch.dict(os.environ, {k: v for k, v in self.env.items() if k != missing}, clear=True):
+                self.assertIsNone(code_intel.start(self.project(), self.head))
+        with patch.dict(os.environ, self.env):
+            self.assertIsNone(code_intel.start(None, self.head))
+        self.assertEqual(self.server.seen, [])
+        self.assertNotIn(context.DEFINITIONS, self.raw())
+        self.assertEqual(context.names(context.MID, self.raw()), context.MID)
+
+    def test_a_review_asks_for_its_head_in_its_own_right_and_waits_for_it(self):
+        self.server.states = ["queued", "running", "ready"]
+        found, row = self.gather()
+        self.assertEqual(row["state"], "used")
+        self.assertIsNotNone(found)
+        # Not a warm request: a review goes ahead of those.
+        self.assertEqual(self.server.seen[0][:3], ("POST", "/v1/index", {"repo": "github.com/acme/repo", "sha": self.head}))
+        self.assertEqual([seen[:2] for seen in self.server.seen[1:3]],
+                         [("GET", f"/v1/index/github.com/acme/repo/{self.head}")] * 2)
+        self.assertEqual({seen[3] for seen in self.server.seen}, {"Bearer secret-token"})
+
+    def test_the_prompt_gains_the_callers_and_the_definitions_the_change_uses(self):
+        found, _ = self.gather()
+        raw = self.raw(intel=found, asked=True)
+        self.assertIn(f"## Use of price in caller.py at line {self.called}\n", raw["call sites"])
+        self.assertIn(f"{self.called}:     return sum(price(key) for key in keys)", raw["call sites"])
+        # Neither the import line nor the name search's hit in a text file.
+        self.assertNotIn("1: from app import price", raw["call sites"])
+        self.assertNotIn("notes.txt", raw["call sites"])
+        self.assertIn("notes.txt", self.raw()["call sites"])
+        # The definition comes with the comment above it, and columns count UTF-16 units past the accent.
+        self.assertEqual(raw[context.DEFINITIONS].split("\n")[1:3],
+                         [f"{self.defined - 1}: # Returns None when the key is missing.", f"{self.defined}: def find(key):"])
+        self.assertIn(f"{self.defined + 1}:     return TABLE.get(key)", raw[context.DEFINITIONS])
+        text, fates = context.assemble(context.names(context.MID, raw), raw, 5000)
+        self.assertIn("# Definitions used\n## Defined in library.py", text)
+        self.assertEqual(fates[-1], {"name": "definitions used", "state": "included"})
+        deep = self.raw("max", intel=found, asked=True)
+        self.assertGreater(len(deep["call sites in context"]), len(raw["call sites"]))
+        self.assertEqual(context.names(context.DEEP, deep)[-1], context.DEFINITIONS)
+
+    def test_neighbouring_constants_share_a_place_and_a_long_body_is_cut(self):
+        found, _ = self.gather()
+        found.bodies = [("library.py", 3, 3, 3), ("library.py", 9, 9, 9), ("library.py", 5, 5, 5), ("library.py", 9, 9, 9),
+                        ("library.py", 20, 30, 38)]
+        parts = found.definitions().split("\n\n")
+        self.assertEqual([part.split("\n")[0] for part in parts],
+                         [f"## Defined in library.py at line {line}" for line in (3, 9, 20)])
+        self.assertEqual(parts[0].split("\n")[1:], ["3: # line 2", "4: # line 3", "5: # line 4"])
+        self.assertTrue(parts[2].endswith("30: # line 29\n[8 more lines]"))
+        with patch.object(code_intel, "MAX_DEFINITIONS", 1):
+            self.assertEqual(found.definitions(), parts[0])
+
+    def test_a_name_the_index_has_no_use_of_stays_with_the_name_search(self):
+        for answer in ({"status": "ok", "symbol": PRICE}, {"status": "not_indexed"},
+                       {"status": "ok", "symbol": PRICE, "incomplete": ["go"],
+                        "results": [spot("caller.py", self.called, 16)]}):
+            with self.subTest(answer=answer):
+                self.server.states = ["ready"]
+                self.server.answer = lambda kind, question: answer if kind == "references" else self.answer(kind, question)
+                found, _ = self.gather()
+                self.assertIn("## Uses of price\n", self.raw(intel=found, asked=True)["call sites"])
+
+    def test_without_an_index_the_review_keeps_its_name_search_and_says_so(self):
+        plain = self.raw()["call sites"]
+        cases = ((["failed"], 202, "indexing failed"), (["queued"], 429, "refused (HTTP 429)"),
+                 ([["odd"]], 202, "unreadable answer"), (["queued"] + ["running"] * 500, 202, "index not ready in time"))
+        for states, code, reason in cases:
+            with self.subTest(reason=reason), patch.object(code_intel, "WAIT_SECONDS", 0.1), \
+                    self.assertLogs("cursor_pr.code_intel", "WARNING") as said:
+                self.server.states, self.server.code = list(states), code
+                found, row = self.gather()
+                self.assertIsNone(found)
+                self.assertEqual((row["state"], row["reason"]), ("unavailable", reason))
+                self.assertNotIn("secret-token", "".join(said.output))
+                raw = self.raw(intel=found, asked=True)
+                self.assertEqual(raw["call sites"], plain)
+                fates = context.assemble(context.names(context.MID, raw), raw, 5000)[1]
+                self.assertEqual(fates[-1], {"name": "definitions used", "state": "unavailable"})
+        self.env[warm.URL] = "http://127.0.0.1:9"
+        with self.assertLogs("cursor_pr.code_intel", "WARNING"):
+            self.assertEqual(self.gather()[1]["reason"], "unreachable")
+        self.token.unlink()
+        with self.assertLogs("cursor_pr.code_intel", "WARNING"):
+            self.assertEqual(self.gather()[1]["reason"], "unreachable")
+
+    def test_a_service_that_stops_answering_midway_leaves_the_review_its_name_search(self):
+        def stops(kind, question):
+            if kind == "references":
+                raise ConnectionAbortedError
+            return self.answer(kind, question)
+
+        self.server.answer = stops
+        self.server.handle_error = lambda *args: None
+        with self.assertLogs("cursor_pr.code_intel", "WARNING"):
+            found, row = self.gather()
+        self.assertEqual((found, row["reason"]), (None, "unreachable"))
+
+    def test_the_wait_is_configurable_within_ten_minutes(self):
+        for value, expected in (("", 240), (" 90 ", 90), ("0", 0), ("99999", 600)):
+            with self.subTest(value=value), patch.dict(os.environ, {code_intel.WAIT: value}):
+                self.assertEqual(code_intel.wait_seconds(), expected)
+        for value in ("-1", "soon", "1.5"):
+            with self.subTest(value=value), patch.dict(os.environ, {code_intel.WAIT: value}), \
+                    self.assertLogs("cursor_pr.code_intel", "WARNING"):
+                self.assertEqual(code_intel.wait_seconds(), 240)
+
+    def test_no_error_while_reading_the_change_fails_the_review(self):
+        with patch.object(code_intel, "hunks", side_effect=KeyError("secret detail")), \
+                self.assertLogs("cursor_pr.code_intel", "WARNING") as said:
+            self.assertEqual(self.gather()[1]["reason"], "failed (KeyError)")
+        self.assertNotIn("secret detail", "".join(said.output))
+
+    def test_an_answer_is_checked_before_a_line_of_the_repository_is_read(self):
+        self.assertEqual(code_intel.place(spot("a/b.py", 3, 2)), ("a/b.py", 3, 2, 3))
+        for row in (None, "x", spot("/etc/passwd", 1), spot("../x", 1), spot("a/../../x", 1), spot("a\nb", 1), spot("", 1),
+                    spot("a", 0), spot("a", True), spot("a", 5, end=4), dict(spot("a", 1), column="1")):
+            with self.subTest(row=row):
+                self.assertIsNone(code_intel.place(row))
+        # A path the head does not hold, or a line past its end, adds nothing.
+        self.server.answer = lambda kind, question: (
+            {"status": "ok", "symbol": PRICE, "results": [spot("missing.py", 1), spot("caller.py", 9999)]}
+            if kind == "references" else self.answer(kind, question))
+        found, _ = self.gather()
+        self.assertEqual(found.call_sites(5)[0], "")
+
+    def test_a_change_in_no_language_the_index_reads_does_not_wait(self):
+        self.files = [file for file in local_change(self.root, self.base, self.commit("notes.txt", "x\n")).files
+                      if file.path == "notes.txt"]
+        self.server.states = ["queued"]
+        with self.assertLogs("cursor_pr.code_intel", "WARNING"):
+            found, row = self.gather()
+        self.assertEqual((found, row["reason"], len(self.server.seen)), (None, "no file in a language it reads", 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

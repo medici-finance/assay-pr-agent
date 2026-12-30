@@ -1,6 +1,6 @@
 # Not applied by kustomization.yaml. Takes reviewer-client.yaml back off the pr-agent Deployment:
-# the account, by both spellings of the field, the token volume and its mounts, and the sync
-# container's two warming settings. It can be applied again, or to a Deployment the client patch
+# the account, by both spellings of the field, the token volume and its mounts, and the settings
+# of the sync and reviewer containers. It can be applied again, or to a Deployment the client patch
 # was never applied to.
 #
 #   kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client-remove.yaml
@@ -36,6 +36,13 @@ spec:
             - mountPath: /var/run/code-intel
               $patch: delete
         - name: reviewer
+          env:
+            - name: REVIEW_CODE_INTEL_CONTEXT
+              $patch: delete
+            - name: REVIEW_CODE_INTEL_URL
+              $patch: delete
+            - name: REVIEW_CODE_INTEL_TOKEN
+              $patch: delete
           volumeMounts:
             - mountPath: /var/run/code-intel
               $patch: delete

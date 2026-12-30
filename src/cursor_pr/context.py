@@ -21,7 +21,9 @@ from .source import ReviewError, base_line, hunks, child_env, git as git_bytes, 
 MID = ("change description", "overlap with the base", "surrounding code", "call sites")
 DEEP = ("change description", "overlap with the base", "earlier comments", "whole changed files",
         "call sites in context", "existing tests")
-HEADED_BLOCKS = {*MID, *DEEP} - {"change description", "overlap with the base"}
+# Added to both when the code-intel service is switched on for reviews.
+DEFINITIONS = "definitions used"
+HEADED_BLOCKS = {*MID, *DEEP, DEFINITIONS} - {"change description", "overlap with the base"}
 DEFINITION = re.compile(r"^\s*(?:export\s+)?(?:(?:public|private|protected|static|async|abstract)\s+)*"
                         r"(?:def|class|func|function|fn|interface|struct)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w{3,})")
 MAX_BLOB = 200_000
@@ -195,9 +197,9 @@ def git_lines(repo, *args, alternates=None):
 
 
 @guarded
-def call_sites(repo, head, files, radius=0):
+def call_sites(repo, head, files, radius=0, names=None):
     """Where the changed functions and types are used elsewhere at the head."""
-    names = symbols(files)
+    names = symbols(files) if names is None else names
     if not names:
         return ""
     args = ["grep", "-n", "-z", "-I", "-w", "-F", "--no-color", "--no-column"]
@@ -340,8 +342,28 @@ def earlier_comments(notes):
     return "\n\n".join(f"## Comment {index}\n{body[:1500]}" for index, body in enumerate(rows[-10:], 1))
 
 
-def gather(tier, root, checkout, change, files, drifted, notes, *, default_target=False):
-    """Raw context for a tier. Called while the head checkout is still available."""
+@guarded
+def indexed_call_sites(intel, repo, head, files, radius, name_radius):
+    """The uses the code-intel index knows, then a name search for the changed names it has none for."""
+    text, rest = intel.call_sites(radius)
+    return "\n\n".join(part for part in (text, call_sites(repo, head, files, name_radius, names=rest)) if part)
+
+
+@guarded
+def definitions_used(intel):
+    return intel.definitions()
+
+
+def names(blocks, raw):
+    """A tier's blocks, with the code-intel block when this review asked for it."""
+    return (*blocks, DEFINITIONS) if DEFINITIONS in raw else blocks
+
+
+def gather(tier, root, checkout, change, files, drifted, notes, *, default_target=False, intel=None, asked=False):
+    """Raw context for a tier. Called while the head checkout is still available.
+
+    With asked, the review asked the code-intel service; intel is its evidence, or None when it could not answer.
+    """
     if tier == "regular":
         return {}
     fork = drifted.get("fork", "")
@@ -349,11 +371,17 @@ def gather(tier, root, checkout, change, files, drifted, notes, *, default_targe
            "overlap with the base": overlap(root, drifted, default_target),
            "surrounding code": surrounding(checkout, change.head, files),
            "call sites": call_sites(checkout, change.head, files)}
+    if intel and (uses := indexed_call_sites(intel, checkout, change.head, files, 5, 0)) is not None:
+        raw["call sites"] = uses
+    if asked:
+        raw[DEFINITIONS] = definitions_used(intel) if intel else None
     if tier == "max":
         raw.update({"earlier comments": earlier_comments(notes) if notes is not None else None,
                     "whole changed files": whole_files(checkout, change.head, files),
                     "call sites in context": call_sites(checkout, change.head, files, radius=15),
                     "existing tests": existing_tests(checkout, change.head, files)})
+        if intel and (uses := indexed_call_sites(intel, checkout, change.head, files, 15, 15)) is not None:
+            raw["call sites in context"] = uses
     return raw
 
 

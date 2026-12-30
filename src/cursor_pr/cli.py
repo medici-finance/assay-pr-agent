@@ -40,7 +40,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
                      check_publication, posted_marker as source_posted_marker, publication_keys as source_publication_keys, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
-from . import auto_delta, buildinfo, failures, guidance_target, more_findings, native_rerun, security, visual, walkthrough, f1
+from . import auto_delta, buildinfo, code_intel, failures, guidance_target, more_findings, native_rerun, security, visual, walkthrough, f1
 from .fitting import USED, add_history, fit, fit_patch, shown_description, with_context  # noqa: F401  moved out of this file; re-exported for callers
 from .queue import WriterRecheckDeferred, request_row, open_queue, claim_head, reserve_automatic_attempt, release_unspent_automatic_attempt, claim_row, remember_published_summary, retarget_request, confirm_queued_writer, prepare_publication, save_prepared, confirm_repository, MOVED, settle_published, settle_failure, confirm_publication, settle  # noqa: F401  moved out of this file; re-exported for callers
 from .automatic import automatic_project, automatic_delta_probe, settle_delta_scope, record_delta_baseline, check_automatic_commands, confirm_automatic_snapshot, confirm_automatic_publication  # noqa: F401  moved out of this file; re-exported for callers
@@ -73,9 +73,10 @@ def merged_fates(groups):
 def reached(prompts):
     """The tier whose context the (pass name, block fates) prompts contained, each tier holding the one below."""
     used = [(name, row["name"]) for name, fates in prompts for row in fates if row["state"] in USED]
-    if not any(block in context.MID for _, block in used):
+    first = (*context.MID, context.DEFINITIONS)
+    if not any(block in first for _, block in used):
         return "regular"
-    return "max" if any(name == "deep" and block not in context.MID for name, block in used) else "mid"
+    return "max" if any(name == "deep" and block not in first for name, block in used) else "mid"
 
 
 def plan_model_advisories(plans, files, tier, budget, limit, reserve, spent, args, cap, *, decisive):
@@ -653,6 +654,10 @@ def execute_review(args, verification_resources):
             if hasattr(args, "sarif_resources"):
                 args.sarif_checkout = checkout
         patch_base = drift.patch_base(base_checkout, checkout, change)
+        intel_row = None
+        # Asked before the scans, so that the index is built while they run.
+        intel = (code_intel.start(getattr(args, "forge_project", None), change.head)
+                 if args.change and args.tier in ("mid", "max") and not args.visual and not args.security else None)
         if args.change:
             all_files = classify_absent(checkout, change.head, all_files, base_root=base_checkout, base=patch_base,
                                         supplied_base=bool(change.patch_base))
@@ -716,8 +721,9 @@ def execute_review(args, verification_resources):
             # The trust boundary is read from the target commit only, also while the checkouts are open.
             args.security_policy = security.read_policy(base_checkout, checkout, change.base)
         else:
+            indexed, intel_row = code_intel.gather(intel, checkout, change.head, files) if intel else (None, None)
             raw = context.gather(args.tier, base_checkout, checkout, change, files, drifted, notes,
-                                 default_target=default_target)
+                                 default_target=default_target, intel=indexed, asked=intel is not None)
     go = None
     if args.go_report:
         go = go_report(args.go_report, change.head)
@@ -788,17 +794,18 @@ def execute_review(args, verification_resources):
                 first_pack, estimated, full = candidate, size, native_full
     prompt, anchors, unseen, has_text = first_pack
     plans = []
-    fates = context.assemble(context.MID, raw, 0)[1] if tier != "regular" else []
-    deep_fates = context.assemble(context.DEEP, raw, 0)[1] if tier == "max" else []
+    mid_blocks, deep_blocks = context.names(context.MID, raw), context.names(context.DEEP, raw)
+    fates = context.assemble(mid_blocks, raw, 0)[1] if tier != "regular" else []
+    deep_fates = context.assemble(deep_blocks, raw, 0)[1] if tier == "max" else []
     first_paths = set()
     if has_text and estimated <= limit:
         if tier != "regular":
             context_options = dict(rendered=rendered, scoped=scoped, description_kind=description_kind, model=args.model)
-            briefed = with_context(files, checks, first_pack, estimated, dropped, first_limit, cap, context.MID, raw,
+            briefed = with_context(files, checks, first_pack, estimated, dropped, first_limit, cap, mid_blocks, raw,
                                    brief=brief, **context_options)
             if brief and not any(row["state"] in USED for row in briefed[2]):
                 # Context is what a mid review adds, so the brief also gives way to the first of it.
-                plain = with_context(files, checks, unbriefed[0], unbriefed[1], dropped, limit, cap, context.MID, raw,
+                plain = with_context(files, checks, unbriefed[0], unbriefed[1], dropped, limit, cap, mid_blocks, raw,
                                      **context_options)
                 if any(row["state"] in USED for row in plain[2]):
                     brief, briefed, full = "", plain, unbriefed[2]
@@ -817,10 +824,10 @@ def execute_review(args, verification_resources):
         deep_anchors = deep_pack[1]
         if deep_size <= deep_limit:
             deep_pack, deep_size, deep_fates, deep_context, _ = with_context(
-                files, checks, deep_pack, deep_size, deep_dropped, deep_limit, cap, context.DEEP, raw,
+                files, checks, deep_pack, deep_size, deep_dropped, deep_limit, cap, deep_blocks, raw,
                 rendered=rendered, focus=DEEP_FOCUS, scoped=scoped, description_kind=description_kind, model=args.model)
             new_paths = any(lines and path not in first_paths for path, lines in deep_anchors.items())
-            extra_context = any(row["name"] not in context.MID and row["state"] in USED for row in deep_fates)
+            extra_context = any(row["name"] not in mid_blocks and row["state"] in USED for row in deep_fates)
             if new_paths or extra_context:
                 plans.append(({"name": "deep", "estimated_input_tokens": deep_size, "state": "planned"},
                               deep_pack[0], deep_anchors, deep_fates))
@@ -833,8 +840,8 @@ def execute_review(args, verification_resources):
         history_name = "history advisories (untrusted data)"
         for index, (row, original_prompt, locations, blocks) in enumerate(plans):
             is_deep = row["name"] == "deep"
-            names, skipped, original_context = ((context.DEEP, deep_dropped, deep_context) if is_deep
-                                                 else (context.MID, dropped, first_context))
+            names, skipped, original_context = ((deep_blocks, deep_dropped, deep_context) if is_deep
+                                                 else (mid_blocks, dropped, first_context))
             notices = prompt_advisories(advisories, locations)
             if not original_context or not notices:
                 continue
@@ -950,6 +957,8 @@ def execute_review(args, verification_resources):
               "severity_counts": None}
     if regular_evidence:
         report["regular_evidence_excerpts"] = regular_evidence
+    if intel_row:
+        report["code_intel"] = intel_row
     if expected_head is not None and valid_sha(change.base) and valid_sha(patch_base):
         report["review_revisions"] = {"base": change.base, "preimage": patch_base}
     if delta is not None:

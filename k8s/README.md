@@ -200,7 +200,7 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
 `k8s/code-intel/` deploys the [code-intel prototype](../code-intel/README.md) (issue #235): SCIP
 definition, references and enclosing queries for one commit of a configured repository. It is a
-spike for evaluation. It is not listed in `k8s/kustomization.yaml`, and the reviewer does not call it. Pin
+spike for evaluation. It is not listed in `k8s/kustomization.yaml`, and reviews do not ask it unless you switch that on ("Use it in reviews" below). Pin
 an image published to `ghcr.io/medici-finance/assay-pr-agent-code-intel` (or one you built) by
 digest on both `image:` lines of `deployment.yaml` and the one in `fetch.yaml`, set the API
 server address in `network.yaml`, create the shared secret the worker presents to the fetch
@@ -339,6 +339,19 @@ kubectl -n pr-agent rollout status deploy/pr-agent --timeout=2m
 
 This restarts the reviewer. If you have already applied the admission policies below, this
 rollout is the first one they judge: make it under watch as that section says.
+
+**Use it in reviews (off by default).** Reviews do not ask the service until
+`REVIEW_CODE_INTEL_CONTEXT` is `1` on the `reviewer` container. The patch above sets it to `0`; change
+that value and patch again, or:
+
+```sh
+kubectl -n pr-agent set env deploy/pr-agent -c reviewer REVIEW_CODE_INTEL_CONTEXT=1
+```
+
+[What it adds to a review](../README.md#code-intelligence-in-reviews-off-by-default) is in the main
+README. `kubectl -n pr-agent logs deploy/pr-agent -c reviewer` says `Code-intel context skipped` and
+why when a review went on without it.
+
 To take the patch off again:
 
 ```sh

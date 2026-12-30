@@ -199,6 +199,58 @@ class TierTests(unittest.TestCase):
         self.assertEqual(states, {("main", base): "empty", ("release", base): "unavailable",
                                   (None, base): "unavailable", ("main", stale): "unavailable"})
 
+    def test_code_intel_evidence_reaches_the_mid_and_max_prompts_and_no_other_review(self):
+        local = source.local_change(self.root, "main", self.head)
+        project = project_from(dict(provider="github", url="https://github.com/acme/app",
+                                    checkout=str(self.root), requester_ids=[7]))
+        change = dict(url=project.change_url(3), state="open", headSha=local.head, baseSha=self.git("rev-parse", "main"),
+                      baseRef="main", changedFiles=len(local.files), diffBaseSha=local.patch_base)
+        patchset = dict(headSha=local.head, complete=True, changedFiles=len(local.files),
+                        files=[dict(filename=file.path, patch=file.patch, status=file.status,
+                                    patchAbsent=file.absent) for file in local.files])
+
+        def review(tier, reason=None):
+            args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3", "--tier", tier,
+                                            "--max-input-tokens", "6000",
+                                            "--cache-dir", str(self.root.parent / f"intel-{tier}-{reason}")])
+            args.forge_project = project
+            args.expected_change_url = change["url"]
+            found = Mock()
+            found.call_sites.side_effect = lambda radius: (f"## Use of compute in src/caller.py at line 3\nradius {radius}", [])
+            found.definitions.return_value = "## Defined in src/helper.py at line 1\n1: def helper():"
+            row = {"state": "unavailable", "reason": reason} if reason else {"state": "used"}
+            with patch.object(source, "run_forge", side_effect=[change, patchset, change]), \
+                 patch.object(guidance_target, "forge_default_branch", return_value="main"), \
+                 patch.object(cli, "context_comments", return_value=[]), \
+                 patch.object(cli.code_intel, "start") as start, \
+                 patch.object(cli.code_intel, "gather", return_value=(None if reason else found, row)):
+                report, code = cli.execute(args)
+            self.assertEqual((code, report["state"]), (0, "reviewed"))
+            return report, start
+
+        for tier, seen in (("mid", {"review": "radius 5"}), ("max", {"review": "radius 5", "deep": "radius 15"})):
+            before = len(self.prompts())
+            report, start = review(tier)
+            start.assert_called_once_with(project, self.head)
+            self.assertEqual((report["code_intel"], report["delivered"]), ({"state": "used"}, tier))
+            prompts = dict(self.prompts()[before:])
+            for kind, radius in seen.items():
+                with self.subTest(tier=tier, kind=kind):
+                    self.assertIn("# Definitions used\n## Defined in src/helper.py at line 1\n1: def helper():", prompts[kind])
+                    self.assertIn(radius, prompts[kind])
+            with seams.seam("post_comment", publication) as post:
+                cli.publish("org/repo#1", self.head, report)
+            self.assertIn("call sites, definitions used", post.call_args.args[3])
+        report, _ = review("mid", "index not ready in time")
+        self.assertEqual(report["code_intel"]["reason"], "index not ready in time")
+        self.assertIn("## Uses of compute\nsrc/caller.py:1:", self.prompts()[-2][1])
+        with seams.seam("post_comment", publication) as post:
+            cli.publish("org/repo#1", self.head, report)
+        self.assertIn("Not included: definitions used (unavailable)", post.call_args.args[3])
+        report, start = review("regular")
+        start.assert_not_called()
+        self.assertNotIn("code_intel", report)
+
     def test_guidance_of_a_pass_that_failed_is_reported_as_not_sent(self):
         self.git("switch", "-q", "main")
         self.write(".assay-review.md", "BASE ROOT: prefer opaque identifiers.")

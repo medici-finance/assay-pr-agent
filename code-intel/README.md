@@ -2,9 +2,10 @@
 
 A prototype code-intelligence service for issue #235. It indexes one commit of a configured
 repository with pinned [SCIP](https://github.com/sourcegraph/scip) indexers and answers
-`definition`, `references` and `enclosing` questions from the stored index. The reviewer does
-not call it; `compare.py` runs it locally against the reviewer's current evidence, and
-[docs/code-intel-comparison.md](../docs/code-intel-comparison.md) has the results.
+`definition`, `references` and `enclosing` questions from the stored index. Mid and max
+reviews ask it when `REVIEW_CODE_INTEL_CONTEXT=1` (off by default, see
+[the main README](../README.md#code-intelligence-in-reviews-off-by-default)); `compare.py` runs it locally
+against the reviewer's own evidence, and [docs/code-intel-comparison.md](../docs/code-intel-comparison.md) has the results.
 
 | Language | Indexer | Version |
 |---|---|---|
