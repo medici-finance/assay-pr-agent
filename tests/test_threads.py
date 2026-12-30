@@ -25,16 +25,21 @@ FINDING = {"path": "demo.py", "line": 2, "end_line": 2, "title": "Evaluates inpu
 OLD_PATCH = "@@ -0,0 +1,3 @@\n+a = 1\n+b = unsafe(x)\n+c = 3\n"
 NEW_PATCH = "@@ -0,0 +1,3 @@\n+a = 1\n+b = int(x)\n+c = 3\n"
 NEW_FILE = "a = 1\nb = int(x)\nc = 3\n"
+KEY = "49325b5733b2d72dc0cebed4"  # Of one comment, as the forge library computes it.
 GITLAB_API = "https://gitlab.example/api/v4"
 GITLAB_PROJECT = GITLAB_API + "/projects/org%2Fproject"
 
 
-def marker(head, key="d" * 24):
+def marker(head, key):
     return f"\n\n<!-- assay:inline-comment key={key} head={head} -->"
 
 
 def inline_body(finding=FINDING, head=OLD, prefix="[High] "):
-    return prefix + fence(finding["title"], 255) + "\n\n" + fence(finding["message"], 2000) + marker(head)
+    """An inline comment as the library posts it: its key is of the text the reviewer sent, the head, and
+    the path and line it was sent for. The prefix is not in the key."""
+    text = fence(finding["title"], 255) + "\n\n" + fence(finding["message"], 2000)
+    parts = ("assay-inline-v1", head, "", finding["path"], str(finding["line"]), text)
+    return prefix + text + marker(head, hashlib.sha256("\0".join(parts).encode()).hexdigest()[:24])
 
 
 class Forge:
@@ -47,6 +52,7 @@ class Forge:
         self.test, self.provider = test, provider
         self.threads, self.files, self.requests, self.writes, self.calls = [], {"demo.py": NEW_FILE}, [], [], []
         self.head = NEW
+        self.history = {}  # The files at the heads reviewed before, by head.
         self.listed, self.fail_relist = False, False
         # A listing the forge refuses, and one the library refuses because the change left the head.
         self.list_refused, self.list_at_other_head = False, False
@@ -88,21 +94,25 @@ class Forge:
                                                   "body": f"Cursor review of {self.head}\nreviewed"}])
             self.test.assertTrue(url.startswith("https://api.github.com/repos/org/project/contents/"))
             path = url.split("/contents/", 1)[1].split("?")[0]
-            self.test.assertEqual(request.url.params["ref"], self.head)
+            files = self.at(request.url.params["ref"])
             self.test.assertEqual(request.headers["Accept"], "application/vnd.github.raw+json")
             if self.file_status != 200:
                 return httpx.Response(self.file_status, json={})
             if self.file_answer is not None:
                 return self.file_answer()
-            if path not in self.files:
+            if path not in files:
                 return httpx.Response(404, json={})
-            return httpx.Response(200, content=self.files[path].encode())
+            return httpx.Response(200, content=files[path].encode())
         if url == GITLAB_API + "/user":
             return httpx.Response(200, json={"id": ME})
         self.test.assertTrue(url.startswith(GITLAB_PROJECT + "/repository/files/"))
         path = url.split("/files/", 1)[1].split("/raw")[0].replace("%2F", "/")
-        self.test.assertEqual(request.url.params["ref"], self.head)
-        return httpx.Response(404, json={}) if path not in self.files else httpx.Response(200, content=self.files[path].encode())
+        files = self.at(request.url.params["ref"])
+        return httpx.Response(404, json={}) if path not in files else httpx.Response(200, content=files[path].encode())
+
+    def at(self, head):
+        """The files at a head: the change's, or one reviewed before."""
+        return self.files if head == self.head else self.history[head]
 
     # The helper's process.
 
@@ -249,6 +259,8 @@ class Harness(unittest.TestCase):
         """Record a review of head in the ledger, as a posted review does."""
         lines = [line[1:] for line in patch_text.split("\n") if line.startswith("+")]
         shown = {"demo.py": {n: line + "\n" for n, line in enumerate(lines, 1)}}
+        if self.forge is not None:
+            self.forge.history[head] = {"demo.py": "\n".join(lines) + "\n"}
         plan = outcomes.publication_plan(SITES[provider], head, findings, shown, {"demo.py"}, seen=seen)
         outcomes.commit(self.state, plan)
         return plan, (SITES[provider], head, findings, shown, {"demo.py"})
@@ -274,7 +286,7 @@ class ReconcileTests(Harness):
     def test_a_fixed_github_thread_gets_one_follow_up_and_is_resolved(self):
         forge = self.setup_forge("github")
         thread = forge.thread()
-        other = forge.thread(author=HUMAN, body="A human's own comment" + marker(OLD))
+        other = forge.thread(author=HUMAN, body="A human's own comment" + marker(OLD, "d" * 24))
         report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], report["threads_resolved"], report["threads_followed_up"]),
                          ("done", 1, 1))
@@ -400,9 +412,36 @@ class ReconcileTests(Harness):
     def test_a_thread_that_does_not_match_its_finding_is_left_alone(self):
         forge = self.setup_forge("github")
         forge.thread(body=inline_body(dict(FINDING, message="Something else.")))
-        forge.thread(line=3)
+        # Written for another line, though the forge now shows it on this finding's.
+        forge.thread(body=inline_body(dict(FINDING, line=3)), line=2)
         report = self.run_twice("github")
         self.assertEqual((report["thread_states"], forge.writes), ({"unmatched": 2}, []))
+
+    def test_a_thread_is_matched_by_the_line_it_was_written_for(self):
+        # Two findings with the same words, on lines 1 and 3. Two lines were put above the first, so the
+        # forge shows its thread on line 3, where the second was. The second is fixed, the first is not.
+        quoted = "@@ -0,0 +1,3 @@\n+first = unsafe(x)\n+b = 2\n+second = unsafe(y)\n"
+        first, second = (dict(FINDING, line=n, end_line=n) for n in (1, 3))
+        files = "import re\nimport os\nfirst = unsafe(x)\nb = 2\nsecond = int(y)\n"
+        for provider in SITES:
+            with self.subTest(provider):
+                self.state = self.root / ("state-" + provider)
+                self.state.mkdir()
+                forge = self.setup_forge(provider)
+                shifted = forge.thread(body=inline_body(first), line=3)
+                fixed = forge.thread(body=inline_body(second), line=5)
+                forge.files = {"demo.py": files}
+                self.record(provider, OLD, [first, second], quoted, seen=1.0)
+                plan, evidence = self.record(
+                    provider, NEW, [], "@@ -0,0 +1,5 @@\n" + "".join(f"+{row}\n" for row in files.splitlines()), seen=2.0)
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+                    report = self.reconcile(provider, plan, evidence)
+                self.assertEqual(report["thread_states"], {"unchanged": 1, "fixed": 1})
+                self.assertEqual((shifted["resolved"], fixed["resolved"]), (False, True))
+
+    def test_the_comment_key_is_the_librarys(self):
+        # forge-helper/review_comments_test.go holds the library to the same value.
+        self.assertEqual(threads.comment_key("a" * 40, "src/a.go", 12, "` title `\n\n` caf\u00e9 `"), KEY)
 
     def test_an_incomplete_review_or_a_project_that_did_not_opt_in_does_nothing(self):
         forge = self.setup_forge("github", reconcile=False)
@@ -569,7 +608,7 @@ class RefusalTests(Harness):
                 self.state.mkdir()
                 finding = {**FINDING, "line": 1, "end_line": 2}
                 forge = self.setup_forge("github")
-                forge.thread(line=1)
+                forge.thread(body=inline_body(finding), line=1)
                 forge.files = {"demo.py": files + "\n"}
                 self.record("github", OLD, [finding], f"@@ -0,0 +1,2 @@\n{added}\n", seen=1.0)
                 plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
@@ -1053,6 +1092,121 @@ class RefusalTests(Harness):
         self.assertEqual(threads.file_lines("a\r\nb\x0cc\n"), {1: "a\r", 2: "b\x0cc"})
 
 
+class EvidenceTests(unittest.TestCase):
+    """What a head shows of a quote, from the file before and after alone."""
+
+    def verdict(self, before, after, start, end=None, *, path="demo.c", other=None):
+        end = end or start
+        rows = {n: line for n, line in enumerate(before.split("\n"), 1)}
+        cited = json.dumps(outcomes.citation(dict(FINDING, line=start, end_line=end), rows, True))
+        self.assertTrue(json.loads(cited)["unique"])
+        shown = {path: {n: line + "\n" for n, line in enumerate(after.split("\n"), 1)}}
+        if other is not None:
+            shown["other.c"] = {40 + n: line + "\n" for n, line in enumerate(other.split("\n"))}
+        files = {(path, OLD): before, (path, NEW): after}
+        return threads.evidence((OLD, path, start, end, "k"), cited, head=NEW, digests=set(), shown=shown,
+                                complete=set(shown), read=lambda *place: files.get(place), prepared=threads.prepare(shown))
+
+    def test_a_comment_put_inside_the_quoted_code_does_not_hide_it(self):
+        quote = "run_unsafe(first, second);"
+        for after in (
+            "run_unsafe(first, /* trusted */ second);",
+            "run_unsafe(/* a */ first, /* b */ second);",
+            "run_unsafe(first, /* over\n * several lines\n */ second);",
+            "run_unsafe(first, // trusted\n    second);",
+            "run_unsafe(first,  # trusted\n    second);",
+            "run_unsafe(first, <!-- trusted --> second);",
+            "run_unsafe(first, {/* trusted */} second);",
+            "run_unsafe(first, { /* trusted */\n } second);",
+            "run_unsafe(first, {# trusted #} second);",
+            "run_unsafe(first, <# trusted #> second);",
+            "run_unsafe(first, (* trusted *) second);",
+            "run_unsafe(first, {- trusted -} second);",
+            "run_unsafe(first, -- trusted\n    second);",
+            "run_unsafe(first, --[[ trusted ]] second);",
+            # What looks like the start of a comment before it, in a string, hides nothing.
+            'glob("src/*"); run_unsafe(first, /* trusted */ second); glob("*/b");',
+            # Quotes do not have to pair, as in Rust.
+            "fn f<'a>() { run_unsafe(first, /* trusted */ second); }",
+        ):
+            with self.subTest(after):
+                self.assertEqual(self.verdict("a\n" + quote + "\nb", "a\n" + after + "\nb", 2), "unchanged")
+        # The code is gone, comments or not.
+        for after in ("run_safe(first, /* trusted */ second);", "/* run it */ run_unsafe(first);", "/*", "x /* never closed"):
+            with self.subTest(after):
+                self.assertEqual(self.verdict("a\n" + quote + "\nb", "a\n" + after + "\nb", 2), "fixed")
+
+    def test_a_comment_changed_beside_the_quoted_code_is_no_fix(self):
+        for path, quote, after, expected in (
+            ("a.sql", "DELETE FROM users -- all of them", "DELETE FROM users -- every one", "unchanged"),
+            ("a.hs", "let r' = unsafePerformIO act -- trusted", "let r' = unsafePerformIO act -- reviewed", "unchanged"),
+            ("a.rs", "fn f(x: &'a str) { run(x) } // trusted", "fn f(x: &'a str) { run(x) } // reviewed", "unchanged"),
+            ("a.hs", "let r' = unsafePerformIO act -- it's safe", "let r' = unsafePerformIO act -- it's fine", "unchanged"),
+            ("a.rs", "fn f(x: &'a str) { run(x) } // it's safe", "fn f(x: &'a str) { run(x) } // it's fine", "unchanged"),
+            ("a.rs", """'"' => run_unsafe(c), // a " ends it""", """'"' => run_unsafe(c), // a quote ends it""", "unchanged"),
+            ("a.cpp", "delay_unsafe(10'000); // it's safe", "delay_unsafe(10'000); // it's fine", "unchanged"),
+            ("a.cpp", "f(1'0); // it's safe", "f(1'0); // it's fine", "ambiguous"),
+            ("a.js", "fetch('http://a.example', unsafe)", "fetch('http://a.example', options)", "fixed"),
+            ("a.css", "#header { /* brand block */ color: red }", "#header { /* top block */ color: red }", "ambiguous"),
+            ("a.ml", "run_unsafe input (* trusted *);;", "run_unsafe input (* reviewed *);;", "ambiguous"),
+            ("a.hs", "run_unsafe input {- trusted -}", "run_unsafe input {- reviewed -}", "ambiguous"),
+            ("a.PS1", "Invoke-Expression $cmd <# trusted #>", "Invoke-Expression $cmd", "ambiguous"),
+            ("a.html", "<p>{{ bio|safe }}</p> {# trusted #}", "<p>{{ bio|safe }}</p>", "ambiguous"),
+            # In another language the same characters are code, and a change to them is a fix.
+            ("a.sh", "docker run --privileged app", "docker run app", "fixed"),
+            ("a.py", "subprocess.run(*command, shell=True)", "subprocess.run(*command, shell=False)", "fixed"),
+        ):
+            with self.subTest(path, quote=quote):
+                self.assertEqual(self.verdict(f"a\n{quote}\nb", f"a\n{after}\nb", 2, path=path), expected)
+
+    def test_a_comment_put_inside_code_that_moved_to_another_file_does_not_hide_it(self):
+        before, after = "a\nrun_unsafe(first, second);\nb", "a\nb"
+        self.assertEqual(self.verdict(before, after, 2, other="run_unsafe(first, /* trusted */ second);"), "moved")
+        self.assertEqual(self.verdict(before, after, 2, other="run_safe(first, /* trusted */ second);"), "fixed")
+
+    def test_a_comment_put_inside_a_short_line_of_the_quote_does_not_hide_it(self):
+        before = "setup = load(user_input);\neval(x)\nb"
+        for after, expected in (
+            ("setup = checked(user_input);\neval(/* trusted */ x)\nb", "ambiguous"),
+            ("setup = checked(user_input);\n/* trusted */ eval(x) // still\nb", "ambiguous"),
+            ("setup = checked(user_input);\neval(x /* trusted\n */)\nb", "ambiguous"),
+            # Not a line of its own: another call that ends the same way.
+            ("setup = checked(user_input);\nsafe_eval(/* trusted */ x)\nb", "fixed"),
+        ):
+            with self.subTest(after):
+                self.assertEqual(self.verdict(before, after, 1, 2), expected)
+
+    def test_a_quote_from_the_middle_of_a_long_comment_proves_nothing(self):
+        before = "/*\nReads the whole input first.\n*/\nrun(x);"
+        self.assertEqual(self.verdict(before, before.replace("whole", "entire"), 2), "ambiguous")
+        page = "<!--\nReads the whole input first.\n-->\n<p>"
+        self.assertEqual(self.verdict(page, page.replace("whole", "entire"), 2), "ambiguous")
+        for path, opener, closer in (("a.ps1", "<#", "#>"), ("a.j2", "{#", "#}"), ("a.ml", "(*", "*)"), ("a.hs", "{-", "-}"),
+                                     ("a.lua", "--[[", "]]"), ("a.sol", "/*////", "////*/")):
+            with self.subTest(path):
+                before = f"{opener}\nReads the whole input first.\n{closer}\nrun x"
+                self.assertEqual(self.verdict(before, before.replace("whole", "entire"), 2, path=path), "ambiguous")
+        # A pattern in the rest of the comment, or in what stands before it, only looks like another opener.
+        for before in ("/*\nReads the whole input first.\nUsed under /api/*.\n*/", "/* All of src/*\nReads the whole input first.\n*/"):
+            with self.subTest(before):
+                self.assertEqual(self.verdict(before, before.replace("whole", "entire"), 2), "ambiguous")
+        # Between two comments, or after a pattern that only looks like the start of one, it is code.
+        for around in ("/* one */\n{}\n/* two */", "/*/// one ///*/\n{}\n/* two */", 'glob("**/*.js") /* one */\n{}\n/* two */', 'ls "src/*"\n{}\necho done', "a\n{}\nb"):
+            with self.subTest(around):
+                before, after = around.format("run_unsafe(first);"), around.format("run_safe(first);")
+                self.assertEqual(self.verdict(before, after, 2), "fixed")
+
+    def test_a_quote_that_cannot_be_placed_in_its_own_file_proves_nothing(self):
+        cited = json.dumps(outcomes.citation(dict(FINDING, line=1, end_line=1), {1: "run_unsafe(first);"}, True))
+        shown = {"demo.c": {1: "run_safe(first);\n"}}
+        for old in (None, "", "something_else();\n", "\nrun_unsafe(first);\n"):
+            with self.subTest(old=old):
+                verdict = threads.evidence(
+                    (OLD, "demo.c", 1, 1, "k"), cited, head=NEW, digests=set(), shown=shown, complete=set(shown),
+                    read=lambda path, at: "run_safe(first);\n" if at == NEW else old, prepared=threads.prepare(shown))
+                self.assertEqual(verdict, "ambiguous")
+
+
 class ReviewRunTests(Harness):
     """The whole review: a re-review posts its summary, records its findings, then reconciles."""
 
@@ -1062,6 +1216,7 @@ class ReviewRunTests(Harness):
                                          "--cache-dir", str(self.root / "cache"), "--max-input-tokens", "6000"])
         args.forge_project = self.project
         self.forge.head = head
+        self.forge.history[head] = {"demo.py": "".join(line[1:] + "\n" for line in patch_text.splitlines() if line[0] == "+")}
         with patch.object(cli, "forge_change", return_value=change), \
              seams.seam("post_comment", publication), patch.object(cli, "scan_files", return_value=[]), \
              patch.object(engine, "invoke", return_value={"findings": findings, "model_usage": None}):

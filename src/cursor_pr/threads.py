@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import re
+from pathlib import PurePosixPath
 from typing import Protocol
 from urllib.parse import quote
 
@@ -36,7 +37,7 @@ from .source import ReviewError, check_publication, publication, run_forge, vali
 log = logging.getLogger(__name__)
 SHA = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
 # The library ends each inline comment with this marker (forgechange inlineMarker).
-MARKER = re.compile(r"\n\n<!-- assay:inline-comment key=[0-9a-f]{24} head=(" + SHA + r") -->\Z")
+MARKER = re.compile(r"\n\n<!-- assay:inline-comment key=([0-9a-f]{24}) head=(" + SHA + r") -->\Z")
 FOLLOWUP = re.compile(r"<!-- assay:thread-followup head=(" + SHA + r") state=(fixed|raised-again) -->")
 # Caps the library uses for the two code spans of an inline comment (inline.CAPS).
 CAPS = (255, 2000)
@@ -46,7 +47,20 @@ COMPLETE_STATES = ("reviewed",)
 KEPT = ("raised-again", "moved", "out-of-scope", "unchanged", "ambiguous")
 # A quoted line with at least this many characters besides spaces is a line of code.
 CODE_LINE = 8
-
+# What starts and ends a comment that can span lines, in any language, and in those a file's name tells.
+BLOCKS = (("/*", "*/"), ("<!--", "-->"))
+OCAML, HASKELL, JINJA, POWERSHELL, LUA = ("(*", "*)"), ("{-", "-}"), ("{#", "#}"), ("<#", "#>"), ("--[[", "]]")
+OWN_BLOCKS = {".ml": OCAML, ".mli": OCAML, ".fs": OCAML, ".fsi": OCAML, ".pas": OCAML, ".hs": HASKELL, ".elm": HASKELL,
+              ".html": JINJA, ".htm": JINJA, ".jinja": JINJA, ".jinja2": JINJA, ".j2": JINJA, ".twig": JINJA, ".tpl": JINJA,
+              ".ps1": POWERSHELL, ".psm1": POWERSHELL, ".lua": LUA}
+# Where `--` starts a comment. Elsewhere it is an option or an operator, and part of the code.
+DASHED = {".sql", ".lua", ".hs", ".elm"}
+# Any comment, by what starts it and what is read again behind it: a line's end is still to be read.
+COMMENTS = [(re.compile(start), re.compile(end)) for start, end in (
+    *((re.escape(opener), re.escape(closer)) for opener, closer in (*BLOCKS, OCAML, HASKELL, JINJA, POWERSHELL, LUA)),
+    (r"\{\s*/\*", r"\*/\s*\}"),  # A comment in JSX, in braces of its own.
+    ("//|#|--", r"(?=\n)"))]
+OPENS = "/<({#-"
 
 class Stale(ReviewError):
     """The change moved on, so this head's evidence no longer describes it."""
@@ -108,9 +122,20 @@ def flat(lines):
     return "".join(words(lines[n].removesuffix("\n") for n in sorted(lines))).replace(" ", "")
 
 
-def code_of(line):
+def blocks(path):
+    """What starts and ends a comment that can span lines in the file."""
+    own = OWN_BLOCKS.get(PurePosixPath(path).suffix.lower())
+    return (*BLOCKS, own) if own else BLOCKS
+
+
+def line_marks(path):
+    """What starts a comment to the end of its line in the file."""
+    return ("#", "//", "--") if PurePosixPath(path).suffix.lower() in DASHED else ("#", "//")
+
+
+def code_of(line, path=""):
     """The code of one line: what stands before a comment that starts outside a string."""
-    quote, at = "", 0
+    quote, at, marks = "", 0, line_marks(path)
     while at < len(line):
         char = line[at]
         if quote:
@@ -120,10 +145,73 @@ def code_of(line):
                 quote = ""
         elif char in "\"'`":
             quote = char
-        elif line.startswith("#", at) or line.startswith("//", at):
+        elif line.startswith(marks, at):
             return line[:at]
         at += 1
     return line
+
+
+def readings(line, path):
+    """The code of one line as code_of() reads it, and as it is if a mark behind a space starts a comment
+    whatever quote marks stand before it: a prime in a Haskell name, a lifetime in Rust or a separator in
+    a C++ number opens no string. Too short a reading only keeps a thread open."""
+    spaced = re.search(r"(?:^|\s)(?:" + "|".join(line_marks(path)) + ")", line)
+    return {code_of(line, path), line[:spaced.start()] if spaced else line}
+
+
+def among_comments(lines, code, short=()):
+    """Whether the code is in `lines` ({number: text}) with comments put inside it: "unchanged" when a
+    line of `code` is there, "ambiguous" when only one of `short` is, as a line of its own, else None.
+
+    No language's rules are followed: whatever looks like a comment, in a string too, may be skipped
+    or may be read as code. A comment put inside a line is found whatever stands before it in the
+    file, and a false match only keeps a thread open.
+
+    One pass over the text, whatever it holds. Bit n of `state` says that the text up to here ends
+    with the first n + 1 characters of a pattern; the patterns stand one after the other.
+    """
+    text = "\n" + "\n".join(lines[n].removesuffix("\n") for n in sorted(lines)) + "\n"
+    patterns = [("unchanged", "".join(line.split())) for line in code]
+    patterns += [("ambiguous", "\n" + line + "\n") for line in short]
+    places, starts, ends, size = {}, 0, {"unchanged": 0, "ambiguous": 0}, 0
+    for kind, pattern in patterns:
+        starts |= 1 << size
+        for char in pattern:
+            places[char] = places.get(char, 0) | 1 << size
+            size += 1
+        ends[kind] |= 1 << size - 1
+    found, state, after, closing = 0, 0, {}, {}  # `after` holds the states to take up behind a comment.
+    for at, char in enumerate(text):
+        state |= after.pop(at, 0)
+        if state and char in OPENS:
+            for opener, closer in COMMENTS:
+                if begin := opener.match(text, at):
+                    if closer not in closing or closing[closer] and closing[closer].start() < begin.end():
+                        closing[closer] = closer.search(text, begin.end())  # Once for each, going forward.
+                    if closing[closer]:
+                        behind = closing[closer].end()
+                        after[behind] = after.get(behind, 0) | state
+        if char == "\n":
+            state |= (state << 1 | starts) & places.get(char, 0)
+        elif not char.isspace():
+            state = (state << 1 | starts) & places.get(char, 0)
+        found |= state
+    return next((kind for kind, last in ends.items() if found & last), None)
+
+
+def inside_comment(rows, start, path):
+    """Whether line `start` of a file is within a comment that began on a line before it: one is opened
+    there and none closed since, and one is closed from the line on. What only looks like an opener, a
+    glob such as `src/*`, can pass for one. A comment nested in another is not followed."""
+    before = "\n".join(rows[n] for n in range(1, start))
+    behind = "\n".join(rows[n] for n in range(start, len(rows) + 1))
+    for opener, closer in blocks(path):
+        at = 0
+        while (begin := before.find(opener, at)) >= 0 and (end := before.find(closer, begin + len(opener))) >= 0:
+            at = end + len(closer)
+        if begin >= 0 and closer in behind:
+            return True
+    return False
 
 
 def prepare(shown):
@@ -133,7 +221,7 @@ def prepare(shown):
 
 def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=None):
     """What the review of `head` shows about the open sighting of a thread."""
-    seen_at, path, _, _, digest = sighting
+    seen_at, path, start, end, digest = sighting
     if seen_at == head:
         return "raised-again"
     if digest in digests:
@@ -148,7 +236,8 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     wanted = list(current["source"])
     if not any(line.strip() for line in wanted):
         return "ambiguous"  # Blank lines prove nothing either way.
-    if any("/*" in part or "*/" in part for part in map(code_of, wanted)):
+    coded = [part for line in wanted for part in readings(line, path)]
+    if any(mark in line for line in wanted for marks in blocks(path) for mark in marks):
         # A block comment is on a quoted line, and one line does not tell where it ends: the code
         # of the line after it may be in the comment. Nothing tells an edit to the comment from a
         # fix.
@@ -157,17 +246,17 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     # eight or more characters. Short lines such as `try:` or `return` prove nothing, so a fix that
     # leaves them in place still reads as one. What is looked for is the code alone, so a change to
     # the comment beside it does not hide a line that is still there.
-    code = [part for part in map(code_of, wanted) if len("".join(part.split())) >= CODE_LINE]
+    code = [part for part in coded if len("".join(part.split())) >= CODE_LINE]
     if not code:
         # No line of the quote can be looked for on its own, so nothing tells an edit to a comment
         # beside the code from a fix: too short to tell.
         return "ambiguous"
     if any(contains({}, wanted, prepared=text) or any(contains({}, [line], prepared=text) for line in code)
-           for other, text in prepared.items() if other != path):
+           or among_comments(shown[other], code) for other, text in prepared.items() if other != path):
         # The quote, or a line of code it quoted, is in another file the patch shows: the code the
         # thread quoted is not gone, wherever it went.
         return "moved"
-    content = read(path)
+    content = read(path, head)
     if content is None:
         return "out-of-scope"
     lines = file_lines(content)
@@ -176,10 +265,18 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
         # The quote, or a line of code it quoted, is still in the file: a change to one line of it,
         # a comment beside the code, does not make the code it quoted gone.
         return "unchanged"
-    short = {"".join(part.split()) for part in map(code_of, wanted) if 0 < len("".join(part.split())) < CODE_LINE}
-    if any("".join(code_of(row).split()) in short for row in lines.values()):
-        # A line of the quote too short to be looked for is a line of the file. It may be the quoted one,
-        # left as it was beside a change to the rest of the quote, so nothing says the quote is gone.
+    short = {"".join(part.split()) for part in coded if 0 < len("".join(part.split())) < CODE_LINE}
+    if (written := among_comments(lines, code, short)):
+        # Still in the file, with a comment put inside it since. Or a line of the quote too short to be
+        # looked for is a line of the file. It may be the quoted one, left as it was beside a change to
+        # the rest of the quote, so nothing says the quote is gone.
+        return written
+    old = read(path, seen_at)
+    rows = file_lines(old) if old else {}
+    if flat({n: rows.get(n, "") for n in range(start, end + 1)}) != "".join(words(wanted)).replace(" ", ""):
+        return "ambiguous"  # The quote cannot be placed in the file it was taken from.
+    if inside_comment(rows, start, path):
+        # The quote is from the middle of a long comment, whose lines carry no mark of it. Only words changed.
         return "ambiguous"
     return "fixed"
 
@@ -188,15 +285,26 @@ def expected_body(cited):
     return "\n\n".join(fence(part, cap) for part, cap in zip((cited.get("title"), cited.get("message")), CAPS))
 
 
+def comment_key(head, path, line, body):
+    """The key the library puts in an inline comment's marker (forgechange InlineCommentKey): a digest of
+    the head, the path before a rename, which the reviewer does not send, the path, the line and the text."""
+    return hashlib.sha256("\0".join(("assay-inline-v1", head, "", path, str(line), body)).encode()).hexdigest()[:24]
+
+
 def matches(thread, sighting, cited):
-    """Whether a forge thread is the inline comment of this sighting: same head, place and finding text."""
+    """Whether a forge thread is the inline comment of this sighting: same head, place and finding text.
+
+    The place is the one in the marker's key, the line the comment was written for. The line the forge
+    reports is not used: it can move with the code above it, onto another finding with the same text.
+    """
     seen_at, path, start, _, _ = sighting
     if not isinstance(cited, dict) or not isinstance(cited.get("title"), str) or not isinstance(cited.get("message"), str):
         return False
-    body = thread["body"]
+    body, expected = thread["body"], expected_body(cited)
     marker = MARKER.search(body)
-    return (seen_at == thread["head"] and path == thread["path"] and start == thread["line"]
-            and body[:marker.start()].endswith(expected_body(cited)))
+    return (seen_at == thread["head"] and path == thread["path"]
+            and marker[1] == comment_key(seen_at, path, start, expected)
+            and body[:marker.start()].endswith(expected))
 
 
 def classify(thread, derived, citations, verdict):
@@ -304,7 +412,7 @@ def own_thread(first, me):
     marker = MARKER.search(body)
     if not marker or first.get("author") != me:
         return None
-    return dict(head=marker[1], path=path, line=line, body=body)
+    return dict(head=marker[2], path=path, line=line, body=body)
 
 
 def summarize(thread, notes, me, complete):
@@ -377,8 +485,8 @@ class Helper:
     What the library reports shapes the threads. It lists visible comments only and says nothing of
     minimized ones, so a reply someone minimized counts as a reply, and the reviewer's own minimized
     follow-up as its last word. On GitHub it reports a thread's line on the current diff, and the line
-    it was opened at only once the diff no longer has it; a thread whose file grew above it does not
-    match its sighting and is left alone. Its comment ids are GitHub's 32-bit `databaseId`, which
+    it was opened at only once the diff no longer has it, so matches() goes by the marker's key. Its
+    comment ids are GitHub's 32-bit `databaseId`, which
     comes back empty past 2^31: the library then refuses to write on the thread, and the refusal counts.
 
     Errors: ReviewError for an answer that cannot be used, or a reply the helper stopped on, which ends
@@ -525,17 +633,17 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
             forge = Helper(project, client, headers, base, number, me, head)
             files = {}
 
-            def read(path):
-                if path not in files:
+            def read(path, at):
+                if (path, at) not in files:
                     try:
-                        files[path] = forge.read(path, head)
+                        files[path, at] = forge.read(path, at)
                     except (ReviewError, httpx.HTTPError, httpx.StreamError) as error:
                         if systemic(error):
                             raise Systemic() from error
-                        files[path] = error  # Read once: every thread on this file is then ambiguous.
-                if isinstance(files[path], Exception):
-                    raise ReviewError("The file at the head could not be compared") from files[path]
-                return files[path]
+                        files[path, at] = error  # Read once: every thread on this file is then ambiguous.
+                if isinstance(files[path, at], Exception):
+                    raise ReviewError("The file could not be compared") from files[path, at]
+                return files[path, at]
 
             def verdict(sighting):
                 try:

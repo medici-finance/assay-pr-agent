@@ -271,3 +271,13 @@ func TestReviewCommentsKeepsWhatABatchPostedWhenItsRecordFails(t *testing.T) {
 		t.Fatalf("%d records were appended after a failed one; answer holds %d", sink.later, len(out.Audit))
 	}
 }
+
+// The reviewer computes a comment's key itself, to tell which finding a thread was opened for
+// (comment_key in src/cursor_pr/threads.py). tests/test_threads.py holds it to the same value.
+func TestTheInlineCommentKeyIsTheOneTheReviewerComputes(t *testing.T) {
+	key := forgechange.InlineCommentKey(strings.Repeat("a", 40),
+		forgechange.InlineComment{Path: "src/a.go", Line: 12, Body: "` title `\n\n` caf\u00e9 `"})
+	if key != "49325b5733b2d72dc0cebed4" {
+		t.Fatalf("the library's key is now %s: threads.py computes it another way", key)
+	}
+}
