@@ -46,10 +46,14 @@ COMPLETE_STATES = ("reviewed",)
 KEPT = ("raised-again", "moved", "out-of-scope", "unchanged", "ambiguous")
 # A quoted line with at least this many characters besides spaces is a line of code.
 CODE_LINE = 8
-# What starts and ends a comment that can span lines, and one that ends with its line, in the
-# languages a change is likely to be in.
+# What starts and ends a comment, in the languages a change is likely to be in: one that spans lines
+# in a quote, then the others, in JSX, Jinja, PowerShell, OCaml and Haskell, and those to a line's end.
 BLOCKS = (("/*", "*/"), ("<!--", "-->"))
-COMMENTS = (*BLOCKS, ("//", "\n"), ("#", "\n"))
+COMMENTS = (*BLOCKS, ("{/*", "*/}"), ("{#", "#}"), ("<#", "#>"), ("(*", "*)"), ("{-", "-}"),
+            ("//", "\n"), ("#", "\n"), ("--", "\n"))
+OPENS = {opener[0] for opener, _ in COMMENTS}
+# Where `--` starts a comment. Elsewhere it is an option or an operator, and part of the code.
+DASHED = (".sql", ".lua", ".hs", ".elm")
 
 
 class Stale(ReviewError):
@@ -112,8 +116,9 @@ def flat(lines):
     return "".join(words(lines[n].removesuffix("\n") for n in sorted(lines))).replace(" ", "")
 
 
-def code_of(line):
+def code_of(line, path=""):
     """The code of one line: what stands before a comment that starts outside a string."""
+    marks = ("#", "//", "--") if path.lower().endswith(DASHED) else ("#", "//")
     quote, at = "", 0
     while at < len(line):
         char = line[at]
@@ -124,7 +129,7 @@ def code_of(line):
                 quote = ""
         elif char in "\"'`":
             quote = char
-        elif line.startswith("#", at) or line.startswith("//", at):
+        elif line.startswith(marks, at):
             return line[:at]
         at += 1
     return line
@@ -154,7 +159,7 @@ def among_comments(lines, code, short=()):
     found, state, after, closing = 0, 0, {}, {}  # `after` holds the states to take up behind a comment.
     for at, char in enumerate(text):
         state |= after.pop(at, 0)
-        if state and char in "/<#":
+        if state and char in OPENS:
             for opener, closer in COMMENTS:
                 if text.startswith(opener, at):
                     begin = at + len(opener)
@@ -172,16 +177,12 @@ def among_comments(lines, code, short=()):
 
 
 def inside_comment(rows, start):
-    """Whether line `start` of a file is within a comment that began on a line before it: the last mark
-    before it opens one and the next from it on closes it. A glob such as `**/*.js` can look like one."""
+    """Whether line `start` of a file is within a comment that began on a line before it: one is opened
+    there and none closed since, and one is closed from the line on. What only looks like an opener, a
+    glob such as `src/*`, can pass for one. A comment nested in another is not followed."""
     before = "\n".join(rows[n] for n in range(1, start))
     behind = "\n".join(rows[n] for n in range(start, len(rows) + 1))
-    for opener, closer in BLOCKS:
-        mark = re.compile(re.escape(opener) + "|" + re.escape(closer))
-        following = mark.search(behind)
-        if following and following[0] == closer and mark.findall(before)[-1:] == [opener]:
-            return True
-    return False
+    return any(opener in before[before.rfind(closer) + 1:] and closer in behind for opener, closer in BLOCKS)
 
 
 def prepare(shown):
@@ -206,7 +207,8 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     wanted = list(current["source"])
     if not any(line.strip() for line in wanted):
         return "ambiguous"  # Blank lines prove nothing either way.
-    if any(mark in part for part in map(code_of, wanted) for marks in BLOCKS for mark in marks):
+    coded = [code_of(line, path) for line in wanted]
+    if any(mark in part for part in coded for marks in BLOCKS for mark in marks):
         # A block comment is on a quoted line, and one line does not tell where it ends: the code
         # of the line after it may be in the comment. Nothing tells an edit to the comment from a
         # fix.
@@ -215,7 +217,7 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     # eight or more characters. Short lines such as `try:` or `return` prove nothing, so a fix that
     # leaves them in place still reads as one. What is looked for is the code alone, so a change to
     # the comment beside it does not hide a line that is still there.
-    code = [part for part in map(code_of, wanted) if len("".join(part.split())) >= CODE_LINE]
+    code = [part for part in coded if len("".join(part.split())) >= CODE_LINE]
     if not code:
         # No line of the quote can be looked for on its own, so nothing tells an edit to a comment
         # beside the code from a fix: too short to tell.
@@ -234,8 +236,8 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
         # The quote, or a line of code it quoted, is still in the file: a change to one line of it,
         # a comment beside the code, does not make the code it quoted gone.
         return "unchanged"
-    short = {"".join(part.split()) for part in map(code_of, wanted) if 0 < len("".join(part.split())) < CODE_LINE}
-    if any("".join(code_of(row).split()) in short for row in lines.values()):
+    short = {"".join(part.split()) for part in coded if 0 < len("".join(part.split())) < CODE_LINE}
+    if any("".join(code_of(row, path).split()) in short for row in lines.values()):
         # A line of the quote too short to be looked for is a line of the file. It may be the quoted one,
         # left as it was beside a change to the rest of the quote, so nothing says the quote is gone.
         return "ambiguous"
