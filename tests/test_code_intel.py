@@ -168,6 +168,10 @@ class CodeIntelTests(unittest.TestCase):
 
     def test_neighbouring_constants_share_a_place_and_a_long_body_is_cut(self):
         found, _ = self.gather()
+        found.sites = {PRICE: [("library.py", 10), ("library.py", 14), ("library.py", 16)]}
+        text, shown = found.call_sites(5)
+        self.assertEqual(text.count("## Use of price"), 2)  # Line 14 is in the lines shown around line 10.
+        self.assertEqual(shown, {("library.py", line) for line in range(5, 22)})
         found.bodies = [("library.py", 3, 3, 3), ("library.py", 9, 9, 9), ("library.py", 5, 5, 5), ("library.py", 9, 9, 9),
                         ("library.py", 20, 30, 38)]
         parts = found.definitions().split("\n\n")

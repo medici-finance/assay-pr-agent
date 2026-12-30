@@ -388,14 +388,13 @@ class Evidence:
 
     def call_sites(self, radius):
         """(text, the (path, line) places it shows): the uses of each changed symbol outside the shown code."""
-        parts, taken, shown = [], set(), set()
+        parts, shown = [], set()
         for symbol, rows in self.sites.items():
             for path, line in rows:
+                if (path, line) in shown:
+                    continue
                 lines = self.lines(path)
                 first, last = max(1, line - radius), min(len(lines), line + radius)
-                if (path, first) in taken:
-                    continue
-                taken.add((path, first))
                 shown.update((path, number) for number in range(first, last + 1))
                 more = " (it has more uses)" if symbol in self.more else ""
                 parts.append(f"## Use of {self.names[symbol]} in {path} at line {line}{more}\n"
