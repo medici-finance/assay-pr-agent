@@ -55,8 +55,6 @@ OWN_BLOCKS = {".ml": OCAML, ".mli": OCAML, ".fs": OCAML, ".fsi": OCAML, ".pas": 
               ".ps1": POWERSHELL, ".psm1": POWERSHELL, ".lua": LUA}
 # Where `--` starts a comment. Elsewhere it is an option or an operator, and part of the code.
 DASHED = {".sql", ".lua", ".hs", ".elm"}
-# Where `'` is part of a name or marks a lifetime, and starts no string.
-PRIMED = {".rs", ".hs", ".elm", ".ml", ".mli", ".fs", ".fsi"}
 # Any comment, by what starts it and what is read again behind it: a line's end is still to be read.
 COMMENTS = [(re.compile(start), re.compile(end)) for start, end in (
     *((re.escape(opener), re.escape(closer)) for opener, closer in (*BLOCKS, OCAML, HASKELL, JINJA, POWERSHELL, LUA)),
@@ -130,32 +128,35 @@ def blocks(path):
     return (*BLOCKS, own) if own else BLOCKS
 
 
-def code_of(line, path=""):
-    """The code of one line: what stands before a comment that starts outside a string.
+def line_marks(path):
+    """What starts a comment to the end of its line in the file."""
+    return ("#", "//", "--") if PurePosixPath(path).suffix.lower() in DASHED else ("#", "//")
 
-    A quote mark that is not closed on the line starts no string. Read so, the code is cut short at
-    worst, and is then still found in the file.
-    """
-    kind = PurePosixPath(path).suffix.lower()
-    marks = ("#", "//", "--") if kind in DASHED else ("#", "//")
-    quotes = "\"`" if kind in PRIMED else "\"'`"
-    while True:
-        quote, at = "", 0
-        while at < len(line):
-            char = line[at]
-            if quote:
-                if char == "\\":
-                    at += 1  # An escaped character, of an escaped quote especially, is not the string's end.
-                elif char == quote:
-                    quote = ""
-            elif char in quotes:
-                quote = char
-            elif line.startswith(marks, at):
-                return line[:at]
-            at += 1
-        if not quote:
-            return line
-        quotes = quotes.replace(quote, "")
+
+def code_of(line, path=""):
+    """The code of one line: what stands before a comment that starts outside a string."""
+    quote, at, marks = "", 0, line_marks(path)
+    while at < len(line):
+        char = line[at]
+        if quote:
+            if char == "\\":
+                at += 1  # An escaped character, of an escaped quote especially, is not the string's end.
+            elif char == quote:
+                quote = ""
+        elif char in "\"'`":
+            quote = char
+        elif line.startswith(marks, at):
+            return line[:at]
+        at += 1
+    return line
+
+
+def readings(line, path):
+    """The code of one line as code_of() reads it, and as it is if a mark behind a space starts a comment
+    whatever quote marks stand before it: a prime in a Haskell name, a lifetime in Rust or a separator in
+    a C++ number opens no string. Too short a reading only keeps a thread open."""
+    spaced = re.search(r"(?:^|\s)(?:" + "|".join(line_marks(path)) + ")", line)
+    return {code_of(line, path), line[:spaced.start()] if spaced else line}
 
 
 def among_comments(lines, code, short=()):
@@ -235,7 +236,7 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     wanted = list(current["source"])
     if not any(line.strip() for line in wanted):
         return "ambiguous"  # Blank lines prove nothing either way.
-    coded = [code_of(line, path) for line in wanted]
+    coded = [part for line in wanted for part in readings(line, path)]
     if any(mark in line for line in wanted for marks in blocks(path) for mark in marks):
         # A block comment is on a quoted line, and one line does not tell where it ends: the code
         # of the line after it may be in the comment. Nothing tells an edit to the comment from a
