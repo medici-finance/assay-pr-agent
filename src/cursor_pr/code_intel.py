@@ -8,7 +8,7 @@ the report says why.
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from itertools import chain, zip_longest
+from itertools import zip_longest
 import logging
 import os
 import re
@@ -34,13 +34,17 @@ MAX_SYMBOLS = 12
 MAX_SITES = 6
 MAX_DEFINITIONS = 15
 MAX_BODY = 40
+MAX_PLACES = 4
+MAX_LINE = 2000
 WORKERS = 4
 SHOWN_RADIUS = 25  # What context.surrounding already shows around each hunk.
 UTF16 = (".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 LANGUAGES = (*UTF16, ".go", ".java", ".rs")
 NAME = re.compile(r"[^\W\d]\w*")
-QUALIFIER = re.compile(r"[\w.:?]*$")
+QUALIFIED = "_.:?"  # What joins a name to its receiver, beside letters and digits.
 IMPORT = re.compile(r"\s*(?:import|from|use|pub use|package|export\s+(?:\*|\{[^}]*\})\s+from|(?:const|let|var)\s.*\brequire)\b")
+# A line that can stand between an import statement's first line and its last.
+IMPORTED = re.compile(r"[\s\w$:,{}*./'\"#-]*")
 ABOVE = re.compile(r"\s*(?:#|//|/\*|\*|@)")
 
 
@@ -82,10 +86,11 @@ class Service:
         self.http.close()
 
     def send(self, method, route, /, **question):
-        body = {"json": {"repo": self.name, "sha": self.sha, **question}} if method == "POST" else {}
+        body = {"repo": self.name, "sha": self.sha, **question} if method == "POST" else None
         try:
             token = self.token.read_text().strip()
-            response = self.http.request(method, self.url + route, headers={"Authorization": "Bearer " + token}, **body)
+            response = self.http.request(method, self.url + route, json=body,
+                                         headers={"Authorization": "Bearer " + token})
             if response.status_code not in (200, 202):
                 raise Unavailable(f"refused (HTTP {response.status_code})")
             answer = response.json()
@@ -152,6 +157,18 @@ def symbol_of(answer):
     return symbol if isinstance(symbol, str) and symbol and not symbol.startswith("local ") and symbol[-1] not in "/:" else None
 
 
+def extent_of(answer):
+    """The whole range of the definition an "enclosing" answer names, or None."""
+    found = answer.get("enclosing") if answer else None
+    return place(found.get("range")) if isinstance(found, dict) else None
+
+
+def name_of(symbol):
+    """The symbol's own name: the last identifier its descriptor spells."""
+    found = NAME.findall(re.sub(r"\([^()]*\)\.?$", "", symbol))
+    return found[-1] if found else symbol[-40:]
+
+
 def column(path, text, index):
     """The index counts UTF-16 units for Python and TypeScript, and UTF-8 bytes for the others."""
     before = text[:index]
@@ -159,26 +176,57 @@ def column(path, text, index):
                 else len(before.encode("utf-8", "surrogatepass")))
 
 
+def runs(rows):
+    """(index, rows) of each run of changed rows in a hunk."""
+    start = None
+    for index, row in enumerate(rows):
+        if not row.is_context and start is None:
+            start = index
+        if start is not None and row.is_context:
+            yield start, rows[start:index]
+            start = None
+    if start is not None:
+        yield start, rows[start:]
+
+
+def in_import(lines, line):
+    """Whether a line is an import, or one name of an import statement that spans lines."""
+    text = lines[line - 1]
+    if IMPORT.match(text):
+        return True
+    for above in reversed(lines[max(0, line - 60):line - 1]):
+        if not IMPORTED.fullmatch(text) or above.lstrip().startswith((")", "}")):
+            return False
+        if IMPORT.match(above):
+            return above.rstrip().endswith(("(", "{", ","))
+        text = above
+    return False
+
+
 class Evidence:
     """What the index says about one change. Built once; rendered for the mid and the deep prompt."""
 
     def __init__(self, service, repo, head, files):
         self.service, self.repo, self.head = service, repo, head
-        self.deadline = time.monotonic() + ASK_SECONDS
+        self.deadline, self.late = time.monotonic() + ASK_SECONDS, False
         self.changed = files
         self.files = [file for file in live(files) if file.path.endswith(LANGUAGES)]
-        self.texts, self.patched, self.near = {}, {}, {}
+        self.texts, self.near = {}, {}
         self.names = {}  # Changed symbol: its name, in the order found.
         self.relied = {}  # Symbol the change uses: where it is defined.
         self.sites = {}  # Changed symbol: its uses outside what the prompt already shows.
-        self.totals = Counter()
-        self.settled = set()  # Names whose uses the index lists in full, so a name search adds only noise.
+        self.more = set()  # Changed symbols with more uses than are shown.
+        self.complete = set()  # Changed symbols whose uses the index lists in full.
+        self.removed = set()  # Names a file no longer defines: their uses resolve to no changed symbol.
         questions = self.questions()
         with ThreadPoolExecutor(WORKERS) as pool:
-            for (kind, file, line, _, name), answer in zip(questions, pool.map(self.first, questions)):
+            answers = list(pool.map(self.first, questions))
+            if questions and not any(answer and answer.get("status") != "not_indexed" for answer, _ in answers):
+                raise Unavailable("no answer in time" if self.late else "the index does not hold the changed files")
+            for (kind, file, name, _), (answer, line) in zip(questions, answers):
                 self.note(kind, file, line, name, answer)
             changed = sorted(self.names, key=lambda symbol: symbol.endswith("#"))[:MAX_SYMBOLS]
-            uses = pool.map(lambda symbol: service.ask("references", self.deadline, symbol=symbol), changed)
+            uses = pool.map(lambda symbol: self.ask("references", symbol=symbol), changed)
             for symbol, answer in zip(changed, uses):
                 self.sites[symbol] = self.outside(symbol, answer)
             wanted = [symbol for symbol in self.relied if symbol not in self.names]
@@ -189,6 +237,12 @@ class Evidence:
             bodies = pool.map(lambda symbol: self.body(symbol, self.relied[symbol]), wanted)
             self.bodies = [body for body in bodies if body]
 
+    def ask(self, kind, **question):
+        answer = self.service.ask(kind, self.deadline, **question)
+        if answer is None:
+            self.late = True
+        return answer
+
     def lines(self, path):
         if path not in self.texts:
             text = blob(self.repo, self.head, path)
@@ -196,54 +250,67 @@ class Evidence:
         return self.texts[path]
 
     def questions(self):
-        """(kind, file, line, column, name): the definition around each edit, and each name an added line uses."""
+        """(kind, file, name, positions): the definition around each edit, and each name an added line uses."""
         around, used = [], []
         for file in self.files:
-            lines, added, near, seen, names = self.lines(file.path), set(), set(), set(), []
+            lines, near, names, defined = self.lines(file.path), set(), {}, Counter()
             for hunk in hunks(file):
-                editing = False
-                for row in hunk:
+                rows = list(hunk)
+                for row in rows:
                     if row.target_line_no is not None:
                         near.update(range(row.target_line_no - SHOWN_RADIUS, row.target_line_no + SHOWN_RADIUS + 1))
-                    if row.is_context:
-                        editing = False
-                        continue
-                    # A run of removed lines alone is placed at the head line that follows it.
-                    at = row.target_line_no or next((later.target_line_no for later in hunk
-                                                     if later.diff_line_no > row.diff_line_no and later.target_line_no), None)
-                    if at and at <= len(lines) and not (editing and DEFINITION.match(row.value) is None):
-                        around.append(("enclosing", file, at, None, None))
-                    editing = True
-                    if not row.is_added or row.target_line_no > len(lines):
-                        continue
-                    added.add(row.target_line_no)
-                    text = lines[row.target_line_no - 1]
-                    for match in NAME.finditer(text):
-                        # The same name behind the same receiver is asked about once per file.
-                        key = QUALIFIER.search(text[:match.start()])[0], match[0]
-                        if key not in seen:
-                            seen.add(key)
-                            names.append(("definition", file, row.target_line_no,
-                                          column(file.path, text, match.start()), match[0]))
-            self.patched[file.path], self.near[file.path] = added, near
-            used.append(names)
-        around = list(dict.fromkeys(around))[:MAX_QUESTIONS // 4]
+                for start, run in runs(rows):
+                    added = [row for row in run if row.is_added and row.target_line_no <= len(lines)]
+                    for row in run:
+                        if match := DEFINITION.match(row.value):
+                            defined[match[1]] += 1 if row.is_added else -1
+                    if added:
+                        edits = [row.target_line_no for row in added if row is added[0] or DEFINITION.match(row.value)]
+                    elif any(DEFINITION.match(row.value) for row in run):
+                        edits = []  # A whole definition went: the line that follows belongs to its neighbour.
+                    else:
+                        edits = [row.target_line_no for row in rows[start + len(run):][:1] if row.target_line_no]
+                    around.extend(("enclosing", file, None, ((line, None),)) for line in edits if line <= len(lines))
+                    for row in added:
+                        self.uses(file.path, row.target_line_no, lines[row.target_line_no - 1], names)
+            self.near[file.path] = near
+            self.removed.update(name for name, count in defined.items() if count < 0)
+            used.append([("definition", file, name, tuple(spots)) for (_, name), spots in names.items()])
+        around = around[:MAX_QUESTIONS // 4]
         # One name from each file in turn, so that a large file cannot take every question.
         turns = (row for turn in zip_longest(*used) for row in turn if row)
         return [*around, *(row for _, row in zip(range(MAX_QUESTIONS - len(around)), turns))]
 
+    def uses(self, path, line, text, names):
+        """Note where a line uses each name. One name behind one receiver is one question for the file, with a few
+        places to ask it at: the first may be in a comment or a string, where the index has nothing."""
+        if len(text) > MAX_LINE:
+            return  # Generated or minified.
+        for match in NAME.finditer(text):
+            start = match.start()
+            while start and (text[start - 1].isalnum() or text[start - 1] in QUALIFIED):
+                start -= 1
+            spots = names.setdefault((text[start:match.start()], match[0]), [])
+            if len(spots) < MAX_PLACES:
+                spots.append((line, column(path, text, match.start())))
+
     def first(self, question):
-        kind, file, line, at, _ = question
-        return self.service.ask(kind, self.deadline, path=file.path, line=line, **({"column": at} if at else {}))
+        """The first of a question's places that has an answer: (answer, line)."""
+        kind, file, _, spots = question
+        answer, line = None, None
+        for line, at in spots:
+            answer = self.ask(kind, path=file.path, line=line, **({"column": at} if at else {}))
+            if answer is None or answer.get("status") != "not_found":
+                break
+        return answer, line
 
     def note(self, kind, file, line, name, answer):
         symbol = symbol_of(answer)
         if symbol is None:
             return
         if kind == "enclosing":
-            spot = place((answer.get("enclosing") or {}).get("range")) if isinstance(answer.get("enclosing"), dict) else None
-            if spot and symbol not in self.names:
-                self.names[symbol] = self.name(symbol, spot)
+            if symbol not in self.names and extent_of(answer):
+                self.names[symbol] = name_of(symbol)
             return
         spots = places(answer)
         if any(spot[0] == file.path and spot[1] == line for spot in spots):
@@ -251,30 +318,32 @@ class Evidence:
         elif spots:
             self.relied.setdefault(symbol, spots[0])
 
-    def name(self, symbol, spot):
-        """The symbol's own name: the last identifier its descriptor spells."""
-        found = NAME.findall(re.sub(r"\([^()]*\)\.?$", "", symbol))
-        return found[-1] if found else symbol[-40:]
-
     def outside(self, symbol, answer):
         """Uses the prompt does not already show: first one for each file, source before tests."""
-        rows, seen = [], set()
         used = places(answer)
         if used and not answer.get("incomplete"):
-            self.settled.add(self.names[symbol])
-        for path, line, _, _ in used:
-            text = self.lines(path)
-            if (path, line) in seen or line > len(text) or line in self.near.get(path, ()) or IMPORT.match(text[line - 1]):
-                continue
-            seen.add((path, line))
-            rows.append((path, line))
-        self.totals[symbol] = len(rows)
-        turn = Counter()
-        order = []
-        for path, line in rows:
-            order.append((-rank(path), turn[path], path, line))
-            turn[path] += 1
-        return [(path, line) for _, _, path, line in sorted(order)[:MAX_SITES]]
+            self.complete.add(symbol)
+        turn, order = Counter(), []
+        for path, line in dict.fromkeys((path, line) for path, line, _, _ in used):
+            if line not in self.near.get(path, ()):
+                order.append((-rank(path), turn[path], path, line))
+                turn[path] += 1
+        rows = []
+        for _, _, path, line in sorted(order):  # Read only as far as needed: a common helper has many users.
+            if len(rows) == MAX_SITES:
+                self.more.add(symbol)
+                break
+            lines = self.lines(path)
+            if line <= len(lines) and not in_import(lines, line):
+                rows.append((path, line))
+        return rows
+
+    def left(self):
+        """The changed names a name search still has to look for: removed ones, and those of which the index lists
+        no use, or not all, for some symbol of that name."""
+        partial = {name for symbol, name in self.names.items() if symbol not in self.complete}
+        settled = set(self.names.values()) - partial - self.removed
+        return [name for name in symbols(self.changed) if name not in settled]
 
     def body(self, symbol, spot):
         """(path, first, last, whole) of a definition, with the comment above it."""
@@ -282,8 +351,10 @@ class Evidence:
         lines = self.lines(path)
         if line > len(lines):
             return None
-        answer = self.service.ask("enclosing", self.deadline, path=path, line=line, column=at)
-        extent = place((answer.get("enclosing") or {}).get("range")) if symbol_of(answer) == symbol else None
+        answer = self.ask("enclosing", path=path, line=line, column=at)
+        if answer is None:
+            return None  # Its length is unknown: better left out than cut without a word.
+        extent = extent_of(answer) if symbol_of(answer) == symbol else None
         if extent and extent[0] == path and extent[1] <= line:
             first, whole = extent[1], min(extent[3], len(lines))
         else:
@@ -295,10 +366,7 @@ class Evidence:
         return path, first, min(whole, max(line, first) + MAX_BODY - 1), whole
 
     def call_sites(self, radius):
-        """(text, names left to the name search): the uses of each changed symbol outside the shown code.
-
-        A name the index has no use of stays with the name search: it may be removed, called through an
-        interface, or in a language the index does not read."""
+        """The uses of each changed symbol outside the shown code."""
         parts, taken = [], set()
         for symbol, rows in self.sites.items():
             for path, line in rows:
@@ -307,13 +375,15 @@ class Evidence:
                 if (path, first) in taken:
                     continue
                 taken.add((path, first))
-                more = f" ({len(rows)} of {self.totals[symbol]} uses shown)" if self.totals[symbol] > len(rows) else ""
+                more = " (it has more uses)" if symbol in self.more else ""
                 parts.append(f"## Use of {self.names[symbol]} in {path} at line {line}{more}\n"
                              + numbered(lines[first - 1:last], first))
-        return "\n\n".join(parts), [name for name in symbols(self.changed) if name not in self.settled]
+        return "\n\n".join(parts)
 
     def definitions(self):
         """The unchanged definitions that the added lines use, which nothing else in the prompt shows."""
+        if self.late and not self.bodies:
+            return None
         spans = []
         for path, first, last, whole in self.bodies:
             shown = self.near.get(path, ())
@@ -340,7 +410,9 @@ def gather(service, repo, head, files):
         service.wait()
         found = Evidence(service, repo, head, files)
         row = {"state": "used", "changed": len(found.names), "definitions": len(found.bodies),
-               "uses": sum(found.totals.values())}
+               "uses": sum(map(len, found.sites.values()))}
+        if found.late:
+            row.update({"state": "partial", "reason": "not every answer came in time"})
     except Unavailable as err:
         found, row = None, {"state": "unavailable", "reason": str(err)}
         log.warning("Code-intel context skipped %s: %s", service.name, err)

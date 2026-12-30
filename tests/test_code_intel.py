@@ -237,6 +237,99 @@ class CodeIntelTests(unittest.TestCase):
             self.assertEqual(self.gather()[1]["reason"], "failed (KeyError)")
         self.assertNotIn("secret detail", "".join(said.output))
 
+    def test_an_index_without_the_changed_files_is_reported_as_unavailable(self):
+        for status, reason in (("not_indexed", "the index does not hold the changed files"), ("timeout", "no answer in time")):
+            with self.subTest(status=status), patch.object(code_intel, "ASK_SECONDS", 0.3), \
+                    self.assertLogs("cursor_pr.code_intel", "WARNING"):
+                self.server.states = ["ready"]
+                self.server.answer = lambda kind, question: {"status": status}
+                self.assertEqual(self.gather()[1]["reason"], reason)
+
+    def change(self, path, before, after):
+        base = self.commit(path, before)
+        self.head = self.commit(path, after)
+        self.files = local_change(self.root, base, self.head).files
+
+    def test_a_name_first_met_in_a_comment_is_asked_about_again_in_the_code(self):
+        self.change("app.py", BEFORE, BEFORE + "# find the key first\ndef cost(key):\n    return find(key)\n")
+
+        def answer(kind, question):
+            if kind == "definition" and question["path"] == "app.py":
+                return ({"status": "ok", "symbol": FIND, "results": [spot("library.py", self.defined, 5)]}
+                        if (question["line"], question["column"]) == (8, 12) else {"status": "not_found"})
+            return self.answer(kind, question)
+
+        self.server.answer = answer
+        found, _ = self.gather()
+        self.assertIn("## Defined in library.py", found.definitions())
+
+    def test_a_name_that_moved_or_that_two_symbols_share_keeps_the_name_search(self):
+        # The index lists a use of the new `price`; a caller of the one that went resolves to nothing.
+        base = self.commit("app.py", BEFORE)
+        self.write("app.py", "from library import find\n")
+        self.head = self.commit("prices.py", AFTER)
+        self.files = local_change(self.root, base, self.head).files
+        found, _ = self.gather()
+        self.assertEqual(found.left(), ["price"])
+        found.removed = set()
+        self.assertEqual(found.left(), [])
+        found.names["scip-python python app 1 other/price()."] = "price"
+        self.assertEqual(found.left(), ["price"])
+
+    def test_running_out_of_time_is_reported_and_leaves_the_name_search(self):
+        for slow, uses in (("references", 0), ("enclosing-body", 1)):
+            with self.subTest(slow=slow), patch.object(code_intel, "ASK_SECONDS", 1):
+                self.server.states = ["ready"]
+                self.server.answer = lambda kind, question: (
+                    {"status": "timeout"} if kind == slow or slow == "enclosing-body" and question.get("path") == "library.py"
+                    else self.answer(kind, question))
+                found, row = self.gather()
+                self.assertEqual((row["state"], row["reason"], row["uses"]), ("partial", "not every answer came in time", uses))
+                raw = self.raw(intel=found, asked=True)
+                self.assertIsNone(raw[context.DEFINITIONS])
+                self.assertEqual("## Uses of price" in raw["call sites"], not uses)
+
+    def test_one_name_of_an_import_that_spans_lines_is_no_use(self):
+        cases = ((("from app import (", "    price,", ")"), 2, True), (("import {", "  a,", "  price as cost,", "} from './app'"), 3, True),
+                 (("use crate::{", "    app::price,", "};"), 2, True), (("total(", "    price,", ")"), 2, False),
+                 (("import app from './app'", "", "price"), 3, False), (("from app import (", "    a,", ")", "price"), 4, False),
+                 (("import app",), 1, True), (("important = price",), 1, False))
+        for lines, line, expected in cases:
+            with self.subTest(lines=lines):
+                self.assertEqual(code_intel.in_import(list(lines), line), expected)
+
+    def test_a_deleted_function_does_not_mark_its_neighbour_as_changed(self):
+        rest = "def kept(key):\n    return key\n"
+        self.change("app.py", "def gone(key):\n    return 1\n\n\n" + rest, rest)
+        found, _ = self.gather()
+        self.assertEqual((found.names, found.left()), ({}, ["gone"]))
+        # A line taken out of a function does mark that function.
+        self.change("app.py", rest.replace("    return", "    log(key)\n    return"), rest)
+        self.server.states = ["ready"]
+        self.assertEqual(list(self.gather()[0].names), [PRICE])
+
+    def test_a_generated_line_costs_no_question(self):
+        self.change("app.py", BEFORE, BEFORE + "x = '" + "a.b " * 1000 + "'\n")
+        self.gather()
+        self.assertEqual([seen for seen in self.server.seen if seen[1] == "/v1/definition"], [])
+
+    def test_only_the_shown_uses_of_a_common_helper_are_read(self):
+        many = [spot(f"user{n}.py", 1) for n in range(100)]
+        self.server.answer = lambda kind, question: (
+            {"status": "ok", "symbol": PRICE, "results": many} if kind == "references" else self.answer(kind, question))
+        with patch.object(code_intel, "blob", side_effect=lambda repo, head, path: (
+                "price(1)\n" if path.startswith("user") else context.blob(repo, head, path))) as read:
+            found, _ = self.gather()
+        self.assertEqual(sum(call.args[2].startswith("user") for call in read.call_args_list), code_intel.MAX_SITES)
+        self.assertIn("at line 1 (it has more uses)", found.call_sites(5))
+
+    def test_a_failed_name_search_is_not_shown_as_an_empty_one(self):
+        found, _ = self.gather()
+        with patch.object(context, "call_sites", return_value=None):
+            self.assertIn("## Use of price", self.raw(intel=found, asked=True)["call sites"])
+            found.sites = {}
+            self.assertIsNone(self.raw(intel=found, asked=True)["call sites"])
+
     def test_an_answer_is_checked_before_a_line_of_the_repository_is_read(self):
         self.assertEqual(code_intel.place(spot("a/b.py", 3, 2)), ("a/b.py", 3, 2, 3))
         for row in (None, "x", spot("/etc/passwd", 1), spot("../x", 1), spot("a/../../x", 1), spot("a\nb", 1), spot("", 1),
@@ -248,7 +341,7 @@ class CodeIntelTests(unittest.TestCase):
             {"status": "ok", "symbol": PRICE, "results": [spot("missing.py", 1), spot("caller.py", 9999)]}
             if kind == "references" else self.answer(kind, question))
         found, _ = self.gather()
-        self.assertEqual(found.call_sites(5)[0], "")
+        self.assertEqual(found.call_sites(5), "")
 
     def test_a_change_in_no_language_the_index_reads_does_not_wait(self):
         self.files = [file for file in local_change(self.root, self.base, self.commit("notes.txt", "x\n")).files

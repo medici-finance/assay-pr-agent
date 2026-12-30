@@ -36,7 +36,8 @@ SOURCE_RANK = 3
 def guarded(gatherer):
     def gather(*args, **kwargs):
         try:
-            return gatherer(*args, **kwargs)[:MAX_RAW]
+            text = gatherer(*args, **kwargs)
+            return None if text is None else text[:MAX_RAW]
         except (ReviewError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             return None
     return gather
@@ -345,13 +346,15 @@ def earlier_comments(notes):
 @guarded
 def indexed_call_sites(intel, repo, head, files, radius, name_radius):
     """The uses the code-intel index knows, then a name search for the changed names it has none for."""
-    text, rest = intel.call_sites(radius)
-    return "\n\n".join(part for part in (text, call_sites(repo, head, files, name_radius, names=rest)) if part)
+    known, searched = intel.call_sites(radius), call_sites(repo, head, files, name_radius, names=intel.left())
+    if searched is None and not known:
+        return None
+    return "\n\n".join(part for part in (known, searched) if part)
 
 
 @guarded
 def definitions_used(intel):
-    return intel.definitions()
+    return intel.definitions()  # None when time ran out before any was read.
 
 
 def names(blocks, raw):
