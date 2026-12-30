@@ -1123,6 +1123,7 @@ class EvidenceTests(unittest.TestCase):
             "run_unsafe(first, (* trusted *) second);",
             "run_unsafe(first, {- trusted -} second);",
             "run_unsafe(first, -- trusted\n    second);",
+            "run_unsafe(first, --[[ trusted ]] second);",
             # What looks like the start of a comment before it, in a string, hides nothing.
             'glob("src/*"); run_unsafe(first, /* trusted */ second); glob("*/b");',
             # Quotes do not have to pair, as in Rust.
@@ -1140,6 +1141,9 @@ class EvidenceTests(unittest.TestCase):
             ("a.sql", "DELETE FROM users -- all of them", "DELETE FROM users -- every one", "unchanged"),
             ("a.hs", "let r' = unsafePerformIO act -- trusted", "let r' = unsafePerformIO act -- reviewed", "unchanged"),
             ("a.rs", "fn f(x: &'a str) { run(x) } // trusted", "fn f(x: &'a str) { run(x) } // reviewed", "unchanged"),
+            ("a.hs", "let r' = unsafePerformIO act -- it's safe", "let r' = unsafePerformIO act -- it's fine", "unchanged"),
+            ("a.rs", "fn f(x: &'a str) { run(x) } // it's safe", "fn f(x: &'a str) { run(x) } // it's fine", "unchanged"),
+            ("a.css", "#header { /* brand block */ color: red }", "#header { /* top block */ color: red }", "ambiguous"),
             ("a.ml", "run_unsafe input (* trusted *);;", "run_unsafe input (* reviewed *);;", "ambiguous"),
             ("a.hs", "run_unsafe input {- trusted -}", "run_unsafe input {- reviewed -}", "ambiguous"),
             ("a.PS1", "Invoke-Expression $cmd <# trusted #>", "Invoke-Expression $cmd", "ambiguous"),
@@ -1174,7 +1178,7 @@ class EvidenceTests(unittest.TestCase):
         page = "<!--\nReads the whole input first.\n-->\n<p>"
         self.assertEqual(self.verdict(page, page.replace("whole", "entire"), 2), "ambiguous")
         for path, opener, closer in (("a.ps1", "<#", "#>"), ("a.j2", "{#", "#}"), ("a.ml", "(*", "*)"), ("a.hs", "{-", "-}"),
-                                     ("a.sol", "/*////", "////*/")):
+                                     ("a.lua", "--[[", "]]"), ("a.sol", "/*////", "////*/")):
             with self.subTest(path):
                 before = f"{opener}\nReads the whole input first.\n{closer}\nrun x"
                 self.assertEqual(self.verdict(before, before.replace("whole", "entire"), 2, path=path), "ambiguous")
@@ -1183,7 +1187,7 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(before):
                 self.assertEqual(self.verdict(before, before.replace("whole", "entire"), 2), "ambiguous")
         # Between two comments, or after a pattern that only looks like the start of one, it is code.
-        for around in ("/* one */\n{}\n/* two */", 'ls "src/*"\n{}\necho done', "a\n{}\nb"):
+        for around in ("/* one */\n{}\n/* two */", "/*/// one ///*/\n{}\n/* two */", 'glob("**/*.js") /* one */\n{}\n/* two */', 'ls "src/*"\n{}\necho done', "a\n{}\nb"):
             with self.subTest(around):
                 before, after = around.format("run_unsafe(first);"), around.format("run_safe(first);")
                 self.assertEqual(self.verdict(before, after, 2), "fixed")

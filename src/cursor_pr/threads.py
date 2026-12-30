@@ -49,15 +49,17 @@ KEPT = ("raised-again", "moved", "out-of-scope", "unchanged", "ambiguous")
 CODE_LINE = 8
 # What starts and ends a comment that can span lines, in any language, and in those a file's name tells.
 BLOCKS = (("/*", "*/"), ("<!--", "-->"))
-OCAML, HASKELL, JINJA, POWERSHELL = ("(*", "*)"), ("{-", "-}"), ("{#", "#}"), ("<#", "#>")
+OCAML, HASKELL, JINJA, POWERSHELL, LUA = ("(*", "*)"), ("{-", "-}"), ("{#", "#}"), ("<#", "#>"), ("--[[", "]]")
 OWN_BLOCKS = {".ml": OCAML, ".mli": OCAML, ".fs": OCAML, ".fsi": OCAML, ".pas": OCAML, ".hs": HASKELL, ".elm": HASKELL,
               ".html": JINJA, ".htm": JINJA, ".jinja": JINJA, ".jinja2": JINJA, ".j2": JINJA, ".twig": JINJA, ".tpl": JINJA,
-              ".ps1": POWERSHELL, ".psm1": POWERSHELL}
+              ".ps1": POWERSHELL, ".psm1": POWERSHELL, ".lua": LUA}
 # Where `--` starts a comment. Elsewhere it is an option or an operator, and part of the code.
 DASHED = {".sql", ".lua", ".hs", ".elm"}
+# Where `'` is part of a name or marks a lifetime, and starts no string.
+PRIMED = {".rs", ".hs", ".elm", ".ml", ".mli", ".fs", ".fsi"}
 # Any comment, by what starts it and what is read again behind it: a line's end is still to be read.
 COMMENTS = [(re.compile(start), re.compile(end)) for start, end in (
-    *((re.escape(opener), re.escape(closer)) for opener, closer in (*BLOCKS, OCAML, HASKELL, JINJA, POWERSHELL)),
+    *((re.escape(opener), re.escape(closer)) for opener, closer in (*BLOCKS, OCAML, HASKELL, JINJA, POWERSHELL, LUA)),
     (r"\{\s*/\*", r"\*/\s*\}"),  # A comment in JSX, in braces of its own.
     ("//|#|--", r"(?=\n)"))]
 OPENS = "/<({#-"
@@ -131,11 +133,12 @@ def blocks(path):
 def code_of(line, path=""):
     """The code of one line: what stands before a comment that starts outside a string.
 
-    A quote mark that is not closed on the line starts no string: a prime of a name in Haskell, a
-    lifetime in Rust. Read so, the code is cut short at worst, and is then still found in the file.
+    A quote mark that is not closed on the line starts no string. Read so, the code is cut short at
+    worst, and is then still found in the file.
     """
-    marks = ("#", "//", "--") if PurePosixPath(path).suffix.lower() in DASHED else ("#", "//")
-    quotes = "\"'`"
+    kind = PurePosixPath(path).suffix.lower()
+    marks = ("#", "//", "--") if kind in DASHED else ("#", "//")
+    quotes = "\"`" if kind in PRIMED else "\"'`"
     while True:
         quote, at = "", 0
         while at < len(line):
@@ -199,10 +202,15 @@ def inside_comment(rows, start, path):
     """Whether line `start` of a file is within a comment that began on a line before it: one is opened
     there and none closed since, and one is closed from the line on. What only looks like an opener, a
     glob such as `src/*`, can pass for one. A comment nested in another is not followed."""
-    # The slash of `/*/` closes nothing.
-    before = "\n".join(rows[n] for n in range(1, start)).replace("/*/", "/* ")
+    before = "\n".join(rows[n] for n in range(1, start))
     behind = "\n".join(rows[n] for n in range(start, len(rows) + 1))
-    return any(opener in before[before.rfind(closer) + 1:] and closer in behind for opener, closer in blocks(path))
+    for opener, closer in blocks(path):
+        at = 0
+        while (begin := before.find(opener, at)) >= 0 and (end := before.find(closer, begin + len(opener))) >= 0:
+            at = end + len(closer)
+        if begin >= 0 and closer in behind:
+            return True
+    return False
 
 
 def prepare(shown):
@@ -228,9 +236,7 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     if not any(line.strip() for line in wanted):
         return "ambiguous"  # Blank lines prove nothing either way.
     coded = [code_of(line, path) for line in wanted]
-    own = blocks(path)[len(BLOCKS):]
-    if (any(mark in part for part in coded for marks in BLOCKS for mark in marks)
-            or any(mark in line for line in wanted for marks in own for mark in marks)):
+    if any(mark in line for line in wanted for marks in blocks(path) for mark in marks):
         # A block comment is on a quoted line, and one line does not tell where it ends: the code
         # of the line after it may be in the comment. Nothing tells an edit to the comment from a
         # fix.
